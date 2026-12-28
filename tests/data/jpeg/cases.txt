@@ -1,0 +1,65 @@
+c211x157-s1x1 ok 211 157 b555cee4
+c211x157-s2x1 ok 211 157 bbe22f14
+c211x157-s2x2 ok 211 157 c46dd26b
+c211x157-s1x2 ok 211 157 f7ce1b56
+c211x157-s4x1 ok 211 157 d197802d
+c64x48-s1x1 ok 64 48 40c503b2
+c64x48-s2x1 ok 64 48 3be7b147
+c64x48-s2x2 ok 64 48 6f9c542f
+c64x48-s1x2 ok 64 48 eada616c
+c64x48-s4x1 ok 64 48 080a6d04
+c17x9-s1x1 ok 17 9 aa5da7c8
+c17x9-s2x1 ok 17 9 67a7924f
+c17x9-s2x2 ok 17 9 7f9672eb
+c17x9-s1x2 ok 17 9 a53e96e3
+c17x9-s4x1 ok 17 9 601d35eb
+c1x1-s1x1 ok 1 1 dc05b12c
+c1x1-s2x1 ok 1 1 dc05b12c
+c1x1-s2x2 ok 1 1 dc05b12c
+c1x1-s1x2 ok 1 1 dc05b12c
+c1x1-s4x1 ok 1 1 dc05b12c
+c8x8-s1x1 ok 8 8 8461af6c
+c8x8-s2x1 ok 8 8 c5df82e2
+c8x8-s2x2 ok 8 8 44ffc023
+c8x8-s1x2 ok 8 8 8461af6c
+c8x8-s4x1 ok 8 8 726921b1
+c300x7-s1x1 ok 300 7 ae82abdf
+c300x7-s2x1 ok 300 7 4ea78c39
+c300x7-s2x2 ok 300 7 486372c7
+c300x7-s1x2 ok 300 7 593fba82
+c300x7-s4x1 ok 300 7 119ed539
+c5x130-s1x1 ok 5 130 ead77188
+c5x130-s2x1 ok 5 130 c803a854
+c5x130-s2x2 ok 5 130 f30ab0d4
+c5x130-s1x2 ok 5 130 5e6d192a
+c5x130-s4x1 ok 5 130 79f93416
+q1 ok 211 157 bdf72b92
+q30 ok 211 157 c74ebf04
+q75 ok 211 157 c46dd26b
+q95 ok 211 157 0d3a28a2
+q100 ok 211 157 88e75031
+optimize ok 211 157 c46dd26b
+progressive ok 211 157 c46dd26b
+progressive-420 ok 211 157 c46dd26b
+progressive-422 ok 211 157 bbe22f14
+progressive-small ok 17 9 7f9672eb
+progressive-q100 ok 211 157 88e75031
+restart-row ok 211 157 c46dd26b
+restart-3b ok 211 157 c46dd26b
+restart-progressive ok 211 157 c46dd26b
+grey ok 211 157 3333a21e
+grey-progressive ok 211 157 3333a21e
+grey-restart ok 211 157 3333a21e
+rgb ok 211 157 1cb69aa5
+rgb-progressive ok 211 157 1cb69aa5
+mixed-sampling ok 211 157 383b3bc5
+luma-smaller ok 211 157 dd1e9889
+float-dct-encoder ok 211 157 85646598
+baseline-tables ok 211 157 a54d724f
+arithmetic unsupported
+arithmetic-progressive unsupported
+precision-12 unsupported
+truncated-header truncated
+truncated-scan truncated
+no-soi malformed
+no-eoi truncated

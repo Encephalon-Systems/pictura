@@ -1,0 +1,14 @@
+--  The example viewer. Needs Tabula and Fenestra checked out beside Pictura.
+with "../pictura.gpr";
+with "../../tabula/tabula.gpr";
+
+project View is
+   for Source_Dirs use (".");
+   for Object_Dir use "../obj/examples";
+   for Exec_Dir use "../bin";
+   for Create_Missing_Dirs use "True";
+   for Main use ("view_png.adb");
+
+   package Compiler renames Pictura.Compiler;
+   package Linker renames Tabula.Linker;
+end View;

@@ -1,0 +1,13 @@
+--  For gnatprove only: Pictura.TIFF through an instance (proof_tiff.ads).
+--    gnatprove -P prove/prove.gpr -u proof_tiff.ads
+with "../pictura.gpr";
+
+project Prove is
+   for Source_Dirs use (".");
+   for Object_Dir use "../obj/prove";
+   for Create_Missing_Dirs use "True";
+   package Compiler renames Pictura.Compiler;
+   package Prove is
+      for Proof_Switches ("Ada") use ("--level=2", "--timeout=40");
+   end Prove;
+end Prove;

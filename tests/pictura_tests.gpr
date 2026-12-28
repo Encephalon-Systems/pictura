@@ -1,0 +1,11 @@
+with "../pictura.gpr";
+
+project Pictura_Tests is
+   for Source_Dirs use (".");
+   for Object_Dir use "../obj/tests-contracts-" & Pictura.Contracts;
+   for Create_Missing_Dirs use "True";
+   for Exec_Dir use "../bin/tests-contracts-" & Pictura.Contracts;
+   for Main use ("test_pictura.adb");
+
+   package Compiler renames Pictura.Compiler;
+end Pictura_Tests;
