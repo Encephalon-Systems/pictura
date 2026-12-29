@@ -12,6 +12,10 @@
 --  tools/make_jpeg_cases.py) gives exactly the pixels libjpeg-turbo's djpeg
 --  makes (their CRC-32), or the status it must.
 --
+--  GIF: every file of tests/data/gif (tools/make_gif_cases.py: written by
+--  Pillow, ImageMagick and by hand) gives the first image's pixels Pillow
+--  reads, by Pictura's rules, or is refused as it must be.
+--
 --  Hostile files: each PngSuite image damaged at random, its CRCs then made
 --  right again so the damage reaches inflate, the filters and the pixels.
 --  Any exception is a failure (and with PICTURA_CONTRACTS=on, any broken
@@ -31,6 +35,7 @@ with Pictura.Inflate;
 with Pictura.PNG;
 with Pictura.JPEG;
 with Pictura.TIFF;
+with Pictura.GIF;
 
 procedure Test_Pictura is
 
@@ -554,6 +559,115 @@ procedure Test_Pictura is
 
    --  Each JPEG case damaged at random (JPEG has no checksums, so all of it
    --  reaches the decoder): never an exception.
+   procedure Decode_GIF (Data : Byte_Array; H : out GIF.Header; Result : out Status; Pixels : out Bytes_Access) is
+   begin
+      Pixels := null;
+      GIF.Read_Header (Data, H, Result);
+      if Result = Ok then
+         Pixels := new Byte_Array (0 .. GIF.Image_Size (H) - 1);
+         GIF.Decode (Data, Pixels.all, H, Result);
+      end if;
+   end Decode_GIF;
+
+   procedure Test_GIF is
+      Dir   : constant String := "tests/data/gif/";
+      List  : File_Type;
+      Count, Passed : Natural := 0;
+   begin
+      Open (List, In_File, Dir & "expected.txt");
+      while not End_Of_File (List) loop
+         declare
+            use Ada.Strings.Fixed;
+            Line    : constant String := Get_Line (List);
+            S1      : constant Natural := Index (Line, " ");
+            Name    : constant String := Line (Line'First .. S1 - 1);
+            Refused : constant Boolean := Line (S1 + 1 .. Line'Last) = "refused";
+            Data    : constant Bytes_Access := Read (Dir & Name & ".gif");
+            H       : GIF.Header;
+            Result  : Status;
+            Pixels  : Bytes_Access;
+            Good    : Boolean;
+         begin
+            Decode_GIF (Data.all, H, Result, Pixels);
+            if Refused then
+               Good := Result /= Ok;
+            else
+               Good := Result = Ok and then Pixels.all = Read (Dir & Name & ".rgba").all;
+            end if;
+            Count := Count + 1;
+            if Good then
+               Passed := Passed + 1;
+            end if;
+            Expect (Good, "gif: " & Name & " gave " & Image (Result) & (if Refused then ", wanted a refusal" else ""));
+         end;
+      end loop;
+      Close (List);
+      Put_Line ("GIF files passed:" & Passed'Image & " of" & Count'Image);
+   end Test_GIF;
+
+   procedure Test_Hostile_GIF is
+      use type Checksums.Word;
+      Dir   : constant String := "tests/data/gif/";
+      List  : File_Type;
+      Seed  : Checksums.Word := 2_463_534_242;
+      Tried, Refused : Natural := 0;
+
+      function Random (Below : Positive) return Natural is
+         use Interfaces;
+      begin
+         Seed := Seed xor Shift_Left (Seed, 13);
+         Seed := Seed xor Shift_Right (Seed, 17);
+         Seed := Seed xor Shift_Left (Seed, 5);
+         return Natural (Seed mod Checksums.Word (Below));
+      end Random;
+   begin
+      Open (List, In_File, Dir & "expected.txt");
+      while not End_Of_File (List) loop
+         declare
+            use Ada.Strings.Fixed;
+            Line : constant String := Get_Line (List);
+            Name : constant String := Line (Line'First .. Index (Line, " ") - 1);
+            Good : constant Bytes_Access := Read (Dir & Name & ".gif");
+         begin
+            for Variant in 1 .. 60 loop
+               declare
+                  Cut : constant Natural := (if Variant mod 7 = 0 then Random (Good'Length) else Good'Length);
+                  D   : constant Bytes_Access := new Byte_Array'(Good (0 .. Cut - 1));
+                  H   : GIF.Header;
+                  Result : Status;
+                  Pixels : Bytes_Access;
+               begin
+                  if D'Length > 0 then
+                     for K in 1 .. 1 + Random (8) loop
+                        declare
+                           At_Byte : constant Natural := Random (D'Length);
+                        begin
+                           D (At_Byte) :=
+                             (case Random (3) is
+                                 when 0 => D (At_Byte) xor 2**Random (8),
+                                 when 1 => Byte (Random (256)),
+                                 when others => 16#FF#);
+                        end;
+                     end loop;
+                  end if;
+                  Decode_GIF (D.all, H, Result, Pixels);
+                  Tried := Tried + 1;
+                  if Result /= Ok then
+                     Refused := Refused + 1;
+                  end if;
+               exception
+                  when E : others =>
+                     Expect (False, "hostile gif: " & Name & " variant" & Variant'Image & " raised "
+                             & Ada.Exceptions.Exception_Information (E));
+               end;
+            end loop;
+         end;
+      end loop;
+      Close (List);
+      Put_Line ("hostile GIF files read without an exception:" & Tried'Image & " (" & Refused'Image
+                & " refused, the rest decoded)");
+   end Test_Hostile_GIF;
+
    procedure Test_Hostile_JPEG is
       use type Checksums.Word;
       Dir   : constant String := "tests/data/jpeg/";
@@ -623,9 +737,11 @@ begin
    Test_PNG;
    Test_JPEG;
    Test_TIFF;
+   Test_GIF;
    Test_Hostile;
    Test_Hostile_JPEG;
    Test_Hostile_TIFF;
+   Test_Hostile_GIF;
    New_Line;
    if Failures = 0 then
       Put_Line ("all passed");

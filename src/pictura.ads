@@ -1,4 +1,4 @@
---  Pictura ("painting"): a PNG and JPEG decoder in SPARK. See README.md.
+--  Pictura ("painting"): picture decoders in SPARK (PNG, JPEG, TIFF, GIF). See README.md.
 --
 --  Nothing here allocates: the caller gives every buffer, sized from the
 --  image's header, and a file that does not fit is refused, never read past.
