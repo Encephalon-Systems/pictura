@@ -226,6 +226,232 @@ package body Pictura.TIFF with SPARK_Mode is
 
       Width_V, Height_V, Bits_V, Comp_V, Photo_V, Fill_V, Orient_V, Samples_V, Rows_V, Planar_V,
       Pred_V, Tile_W_V, Tile_H_V, Extra_V, Format_V : Wide := 0;
+
+      --  The directory's entries, Count of them at IFD: each tag this reader
+      --  uses, with where its values are (in the entry itself when they fit).
+      procedure Read_Entries is
+
+      begin
+         for K in 0 .. Count - 1 loop
+            declare
+               E      : constant Wide := IFD + (if F.Big then 8 else 2) + K * (if F.Big then 20 else 12);
+               Tag, Typ, N, Off : Wide := 0;
+               Field  : constant Wide := E + (if F.Big then 12 else 8);   --  the value field
+            begin
+               Read_Number (S, E, 2, F.Little, Tag, Ok);
+               if Ok then
+                  Read_Number (S, E + 2, 2, F.Little, Typ, Ok);
+               end if;
+               if Ok then
+                  Read_Number (S, E + 4, (if F.Big then 8 else 4), F.Little, N, Ok);
+               end if;
+               if not Ok then
+                  Result := Truncated;
+                  return;
+               end if;
+               for T in Tag_Name loop
+                  if Tag_Number (T) = Tag and then not Tags (T).Present then
+                     if Type_Size (Typ) = 0 or else N < 1 or else N > 2**31 then
+                        Result := Malformed;
+                        return;
+                     end if;
+                     if N * Wide (Type_Size (Typ)) <= (if F.Big then 8 else 4) then
+                        Off := Field;
+                     else
+                        Read_Number (S, Field, (if F.Big then 8 else 4), F.Little, Off, Ok);
+                        if not Ok then
+                           Result := Truncated;
+                           return;
+                        end if;
+                     end if;
+                     if Off not in 0 .. 2**62 then
+                        Result := Truncated;
+                        return;
+                     end if;
+                     Tags (T) := (Present => True, Size => Type_Size (Typ), Count => N, Values_At => Off);
+                  end if;
+               end loop;
+            end;
+         end loop;
+         Result := Pictura.Ok;
+      end Read_Entries;
+
+      --  The tags' values, each with its default when absent, checked: a
+      --  size within bounds, and the same depth for every sample.
+      procedure Read_Values is
+
+      begin
+         Get (Width, 0, Width_V);
+         Get (Height, 0, Height_V);
+         Get (Bits, 1, Bits_V);
+         Get (Compression, 1, Comp_V);
+         Get (Photometric, -1, Photo_V);
+         Get (Fill_Order, 1, Fill_V);
+         Get (Orientation, 1, Orient_V);
+         Get (Samples, 1, Samples_V);
+         Get (Rows_Per_Strip, 2**32 - 1, Rows_V);
+         Get (Planar, 1, Planar_V);
+         Get (Predictor, 1, Pred_V);
+         Get (Tile_Width, 0, Tile_W_V);
+         Get (Tile_Height, 0, Tile_H_V);
+         Get (Extra_Samples, 0, Extra_V);
+         Get (Sample_Format, 1, Format_V);
+         if not All_Read then
+            Result := Truncated;
+            return;
+         end if;
+
+         if Width_V <= 0 or else Height_V <= 0 or else Photo_V < 0 then
+            Result := Malformed;
+            return;
+         elsif Width_V > Max_Side or else Height_V > Max_Side then
+            Result := Too_Large;
+            return;
+         elsif Samples_V not in 1 .. 8 or else Bits_V not in 1 | 2 | 4 | 8 | 16 then
+            Result := (if Samples_V in 1 .. 8 and then Bits_V in 1 .. 64 then Unsupported else Malformed);
+            return;
+         elsif Format_V /= 1 then
+            Result := Unsupported;   --  signed or floating-point samples
+            return;
+         end if;
+
+         --  Every sample has the same depth.
+         for K in 1 .. Samples_V - 1 loop
+            if Tags (Bits).Present and then Tags (Bits).Count > K then
+               Value (S, Tags (Bits), K, F.Little, 1, V, Ok);
+               if not Ok then
+                  Result := Truncated;
+                  return;
+               elsif V /= Bits_V then
+                  Result := Unsupported;
+                  return;
+               end if;
+            end if;
+         end loop;
+         Result := Pictura.Ok;
+      end Read_Values;
+
+      --  The page's shape and order into P, then its compression and
+      --  predictor (only those read here).
+      procedure Read_Coding is
+
+      begin
+         P.Width := Natural (Width_V);
+         P.Height := Natural (Height_V);
+         P.Bits := Natural (Bits_V);
+         P.Samples := Natural (Samples_V);
+         P.Little_Endian := F.Little;
+         P.Orientation := (if Orient_V in 1 .. 8 then Natural (Orient_V) else 1);
+         P.Fill_Reversed := Fill_V = 2;
+         P.Planar := Planar_V = 2 and then Samples_V > 1;
+
+         case Comp_V is
+            when 1 => P.Compression := None;
+            when 5 => P.Compression := LZW;
+            when 8 | 32_946 => P.Compression := Deflate;
+            when 32_773 => P.Compression := PackBits;
+            when others =>
+               Result := Unsupported;   --  CCITT, JPEG, zstd and the rest
+               return;
+         end case;
+
+         if Pred_V = 2 then
+            if P.Bits not in 8 | 16 then
+               Result := Malformed;
+               return;
+            end if;
+            P.Predictor := P.Compression in LZW | Deflate;   --  as libtiff: only with these
+         elsif Pred_V /= 1 then
+            Result := Unsupported;   --  the floating-point predictor
+            return;
+         end if;
+         Result := Pictura.Ok;
+      end Read_Coding;
+
+      --  What the samples are: their photometric meaning, any alpha, and the
+      --  colour map of a palette page.
+      procedure Read_Samples is
+            Base : Natural;
+      begin
+            case Photo_V is
+               when 0 => P.Photometric := White_Is_Zero;
+               when 1 => P.Photometric := Black_Is_Zero;
+               when 2 => P.Photometric := RGB;
+               when 3 => P.Photometric := Palette;
+               when others =>
+                  Result := Unsupported;   --  CMYK, YCbCr, Lab, masks
+                  return;
+            end case;
+            Base := (if P.Photometric = RGB then 3 else 1);
+            if P.Samples < Base
+              or else (P.Photometric = RGB and then P.Bits < 8)
+              or else (P.Photometric = Palette and then (P.Bits > 8 or else P.Samples /= 1))
+            then
+               Result := (if P.Samples < Base then Malformed else Unsupported);
+               return;
+            end if;
+            if P.Samples > Base then
+               P.Alpha := (case Extra_V is
+                              when 1 => Associated, when 2 => Unassociated, when others => No_Alpha);
+            end if;
+            if P.Photometric = Palette then
+               if not Tags (Colour_Map).Present or else Tags (Colour_Map).Size /= 2
+                 or else Tags (Colour_Map).Count /= 3 * Wide (Levels (P.Bits))
+               then
+                  Result := Malformed;
+                  return;
+               end if;
+               P.Colour_Map_At := Tags (Colour_Map).Values_At;
+            end if;
+         Result := Pictura.Ok;
+      end Read_Samples;
+
+      --  Strips or tiles: their size, how many there are across and down,
+      --  and where their offsets and byte counts are.
+      procedure Read_Blocks is
+            Offs, Counts : Tag_Entry;
+            Planes : constant Natural := (if P.Planar then P.Samples else 1);
+      begin
+            if Tags (Tile_Width).Present or else Tags (Tile_Offsets).Present then
+               if Tile_W_V not in 1 .. Max_Side or else Tile_H_V not in 1 .. Max_Side then
+                  Result := Malformed;
+                  return;
+               end if;
+               P.Block_Width := Natural (Tile_W_V);
+               P.Block_Height := Natural (Tile_H_V);
+               Offs := Tags (Tile_Offsets);
+               Counts := Tags (Tile_Counts);
+            else
+               P.Block_Width := P.Width;
+               P.Block_Height := (if Rows_V in 1 .. Height_V then Natural (Rows_V) else P.Height);
+               Offs := Tags (Strip_Offsets);
+               Counts := Tags (Strip_Counts);
+            end if;
+            declare
+               Across : constant Wide := (Width_V + Wide (P.Block_Width) - 1) / Wide (P.Block_Width);
+               Down   : constant Wide := (Height_V + Wide (P.Block_Height) - 1) / Wide (P.Block_Height);
+            begin
+               if Across not in 1 .. Max_Side or else Down not in 1 .. Max_Side then
+                  Result := Malformed;   --  cannot be: a block is at least one pixel
+                  return;
+               end if;
+               P.Blocks_Across := Natural (Across);
+               P.Blocks_Down := Natural (Down);
+            end;
+            if not Offs.Present or else not Counts.Present
+              or else Offs.Size not in 2 | 4 | 8 or else Counts.Size not in 2 | 4 | 8
+              or else Offs.Count < Wide (P.Blocks_Across) * Wide (P.Blocks_Down) * Wide (Planes)
+              or else Counts.Count < Offs.Count
+            then
+               Result := Malformed;
+               return;
+            end if;
+            P.Offsets_At := Offs.Values_At;
+            P.Offsets_Size := Offs.Size;
+            P.Counts_At := Counts.Values_At;
+            P.Counts_Size := Counts.Size;
+         Result := Pictura.Ok;
+      end Read_Blocks;
    begin
       P := (others => <>);
       Read_File_Header (S, F, Result);
@@ -245,207 +471,30 @@ package body Pictura.TIFF with SPARK_Mode is
          return;
       end if;
 
-      --  The entries this reader uses.
-      for K in 0 .. Count - 1 loop
-         declare
-            E      : constant Wide := IFD + (if F.Big then 8 else 2) + K * (if F.Big then 20 else 12);
-            Tag, Typ, N, Off : Wide := 0;
-            Field  : constant Wide := E + (if F.Big then 12 else 8);   --  the value field
-         begin
-            Read_Number (S, E, 2, F.Little, Tag, Ok);
-            if Ok then
-               Read_Number (S, E + 2, 2, F.Little, Typ, Ok);
-            end if;
-            if Ok then
-               Read_Number (S, E + 4, (if F.Big then 8 else 4), F.Little, N, Ok);
-            end if;
-            if not Ok then
-               Result := Truncated;
-               return;
-            end if;
-            for T in Tag_Name loop
-               if Tag_Number (T) = Tag and then not Tags (T).Present then
-                  if Type_Size (Typ) = 0 or else N < 1 or else N > 2**31 then
-                     Result := Malformed;
-                     return;
-                  end if;
-                  if N * Wide (Type_Size (Typ)) <= (if F.Big then 8 else 4) then
-                     Off := Field;
-                  else
-                     Read_Number (S, Field, (if F.Big then 8 else 4), F.Little, Off, Ok);
-                     if not Ok then
-                        Result := Truncated;
-                        return;
-                     end if;
-                  end if;
-                  if Off not in 0 .. 2**62 then
-                     Result := Truncated;
-                     return;
-                  end if;
-                  Tags (T) := (Present => True, Size => Type_Size (Typ), Count => N, Values_At => Off);
-               end if;
-            end loop;
-         end;
-      end loop;
-
-      Get (Width, 0, Width_V);
-      Get (Height, 0, Height_V);
-      Get (Bits, 1, Bits_V);
-      Get (Compression, 1, Comp_V);
-      Get (Photometric, -1, Photo_V);
-      Get (Fill_Order, 1, Fill_V);
-      Get (Orientation, 1, Orient_V);
-      Get (Samples, 1, Samples_V);
-      Get (Rows_Per_Strip, 2**32 - 1, Rows_V);
-      Get (Planar, 1, Planar_V);
-      Get (Predictor, 1, Pred_V);
-      Get (Tile_Width, 0, Tile_W_V);
-      Get (Tile_Height, 0, Tile_H_V);
-      Get (Extra_Samples, 0, Extra_V);
-      Get (Sample_Format, 1, Format_V);
-      if not All_Read then
-         Result := Truncated;
+      Read_Entries;
+      if Result /= Pictura.Ok then
          return;
       end if;
 
-      if Width_V <= 0 or else Height_V <= 0 or else Photo_V < 0 then
-         Result := Malformed;
-         return;
-      elsif Width_V > Max_Side or else Height_V > Max_Side then
-         Result := Too_Large;
-         return;
-      elsif Samples_V not in 1 .. 8 or else Bits_V not in 1 | 2 | 4 | 8 | 16 then
-         Result := (if Samples_V in 1 .. 8 and then Bits_V in 1 .. 64 then Unsupported else Malformed);
-         return;
-      elsif Format_V /= 1 then
-         Result := Unsupported;   --  signed or floating-point samples
+      Read_Values;
+      if Result /= Pictura.Ok then
          return;
       end if;
 
-      --  Every sample has the same depth.
-      for K in 1 .. Samples_V - 1 loop
-         if Tags (Bits).Present and then Tags (Bits).Count > K then
-            Value (S, Tags (Bits), K, F.Little, 1, V, Ok);
-            if not Ok then
-               Result := Truncated;
-               return;
-            elsif V /= Bits_V then
-               Result := Unsupported;
-               return;
-            end if;
-         end if;
-      end loop;
-
-      P.Width := Natural (Width_V);
-      P.Height := Natural (Height_V);
-      P.Bits := Natural (Bits_V);
-      P.Samples := Natural (Samples_V);
-      P.Little_Endian := F.Little;
-      P.Orientation := (if Orient_V in 1 .. 8 then Natural (Orient_V) else 1);
-      P.Fill_Reversed := Fill_V = 2;
-      P.Planar := Planar_V = 2 and then Samples_V > 1;
-
-      case Comp_V is
-         when 1 => P.Compression := None;
-         when 5 => P.Compression := LZW;
-         when 8 | 32_946 => P.Compression := Deflate;
-         when 32_773 => P.Compression := PackBits;
-         when others =>
-            Result := Unsupported;   --  CCITT, JPEG, zstd and the rest
-            return;
-      end case;
-
-      if Pred_V = 2 then
-         if P.Bits not in 8 | 16 then
-            Result := Malformed;
-            return;
-         end if;
-         P.Predictor := P.Compression in LZW | Deflate;   --  as libtiff: only with these
-      elsif Pred_V /= 1 then
-         Result := Unsupported;   --  the floating-point predictor
+      Read_Coding;
+      if Result /= Pictura.Ok then
          return;
       end if;
 
-      --  What the samples are.
-      declare
-         Base : Natural;
-      begin
-         case Photo_V is
-            when 0 => P.Photometric := White_Is_Zero;
-            when 1 => P.Photometric := Black_Is_Zero;
-            when 2 => P.Photometric := RGB;
-            when 3 => P.Photometric := Palette;
-            when others =>
-               Result := Unsupported;   --  CMYK, YCbCr, Lab, masks
-               return;
-         end case;
-         Base := (if P.Photometric = RGB then 3 else 1);
-         if P.Samples < Base
-           or else (P.Photometric = RGB and then P.Bits < 8)
-           or else (P.Photometric = Palette and then (P.Bits > 8 or else P.Samples /= 1))
-         then
-            Result := (if P.Samples < Base then Malformed else Unsupported);
-            return;
-         end if;
-         if P.Samples > Base then
-            P.Alpha := (case Extra_V is
-                           when 1 => Associated, when 2 => Unassociated, when others => No_Alpha);
-         end if;
-         if P.Photometric = Palette then
-            if not Tags (Colour_Map).Present or else Tags (Colour_Map).Size /= 2
-              or else Tags (Colour_Map).Count /= 3 * Wide (Levels (P.Bits))
-            then
-               Result := Malformed;
-               return;
-            end if;
-            P.Colour_Map_At := Tags (Colour_Map).Values_At;
-         end if;
-      end;
+      Read_Samples;
+      if Result /= Pictura.Ok then
+         return;
+      end if;
 
-      --  Strips or tiles.
-      declare
-         Offs, Counts : Tag_Entry;
-         Planes : constant Natural := (if P.Planar then P.Samples else 1);
-      begin
-         if Tags (Tile_Width).Present or else Tags (Tile_Offsets).Present then
-            if Tile_W_V not in 1 .. Max_Side or else Tile_H_V not in 1 .. Max_Side then
-               Result := Malformed;
-               return;
-            end if;
-            P.Block_Width := Natural (Tile_W_V);
-            P.Block_Height := Natural (Tile_H_V);
-            Offs := Tags (Tile_Offsets);
-            Counts := Tags (Tile_Counts);
-         else
-            P.Block_Width := P.Width;
-            P.Block_Height := (if Rows_V in 1 .. Height_V then Natural (Rows_V) else P.Height);
-            Offs := Tags (Strip_Offsets);
-            Counts := Tags (Strip_Counts);
-         end if;
-         declare
-            Across : constant Wide := (Width_V + Wide (P.Block_Width) - 1) / Wide (P.Block_Width);
-            Down   : constant Wide := (Height_V + Wide (P.Block_Height) - 1) / Wide (P.Block_Height);
-         begin
-            if Across not in 1 .. Max_Side or else Down not in 1 .. Max_Side then
-               Result := Malformed;   --  cannot be: a block is at least one pixel
-               return;
-            end if;
-            P.Blocks_Across := Natural (Across);
-            P.Blocks_Down := Natural (Down);
-         end;
-         if not Offs.Present or else not Counts.Present
-           or else Offs.Size not in 2 | 4 | 8 or else Counts.Size not in 2 | 4 | 8
-           or else Offs.Count < Wide (P.Blocks_Across) * Wide (P.Blocks_Down) * Wide (Planes)
-           or else Counts.Count < Offs.Count
-         then
-            Result := Malformed;
-            return;
-         end if;
-         P.Offsets_At := Offs.Values_At;
-         P.Offsets_Size := Offs.Size;
-         P.Counts_At := Counts.Values_At;
-         P.Counts_Size := Counts.Size;
-      end;
+      Read_Blocks;
+      if Result /= Pictura.Ok then
+         return;
+      end if;
 
       if Block_Row_Bytes (P) * Wide (P.Block_Height) > Max_Block then
          Result := Too_Large;
