@@ -90,12 +90,10 @@ stated contract:
 <tr><td>PNG (with zlib and checksums)</td><td>676</td><td>0</td></tr>
 <tr><td>LZW and PackBits</td><td>105</td><td>0</td></tr>
 <tr><td>TIFF (through <code>prove/</code>'s instance)</td><td>580</td><td>0</td></tr>
-<tr><td>JPEG</td><td>1,993</td><td>in progress</td></tr>
+<tr><td>JPEG</td><td>931</td><td>0</td></tr>
 </table>
 
-The JPEG reader's first full proof left 163 checks open, nearly all in
-the scan decoder's nested procedures; they have been rewritten to be
-provable and are being proved again. Its tests pass either way.
+Every decoder is proved: 2,292 checks, none open.
 
 Where a bound follows from the image's own sizes but would be costly to
 prove, the code checks it anyway and refuses or skips what fails (most

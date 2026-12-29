@@ -811,7 +811,7 @@ package body Pictura.JPEG with SPARK_Mode is
             end Add_DC;
          begin
             Ok := Malformed;
-            if First < Coefficients'First or else First > Coefficients'Last - 63 then
+            if First < Coefficients'First or else Wide (First) > Wide (Coefficients'Last) - 63 then
                return;   --  cannot be: the blocks were laid out inside Coefficients
             end if;
             if not H.Progressive then
@@ -1177,8 +1177,8 @@ package body Pictura.JPEG with SPARK_Mode is
             VR : constant Positive := Natural'Max (1, Vmax / C (K).V);
             W  : constant Positive := Natural'Max (1, C (K).Width);
             HD : constant Positive := Natural'Max (1, C (K).Height);
-            I  : constant Natural := Natural'Min (X / HR, W - 1);
-            J  : constant Natural := Natural'Min (Y / VR, HD - 1);
+            I  : constant Place := Natural'Min (X / HR, W - 1);
+            J  : constant Place := Natural'Min (Y / VR, HD - 1);
          begin
             if HR = 1 and then VR = 1 then
                return Byte (Sample (K, I, J));
@@ -1192,14 +1192,14 @@ package body Pictura.JPEG with SPARK_Mode is
                end if;
             elsif HR = 1 and then VR = 2 then                  --  h1v2
                declare
-                  JN : constant Natural :=
+                  JN : constant Place :=
                     (if Y mod 2 = 0 then (if J = 0 then 0 else J - 1) else Natural'Min (J + 1, HD - 1));
                begin
                   return Byte ((3 * Sample (K, I, J) + Sample (K, I, JN) + (if Y mod 2 = 0 then 1 else 2)) / 4);
                end;
             elsif HR = 2 and then VR = 2 and then W > 2 then   --  h2v2
                declare
-                  JN : constant Natural :=
+                  JN : constant Place :=
                     (if Y mod 2 = 0 then (if J = 0 then 0 else J - 1) else Natural'Min (J + 1, HD - 1));
                   function Col_Sum (Col : Place) return Natural is
                     (3 * Sample (K, Col, J) + Sample (K, Col, JN));
@@ -1225,7 +1225,7 @@ package body Pictura.JPEG with SPARK_Mode is
                      First : constant Natural := Block_At (K, BX, BY);
                   begin
                      --  Always inside: the blocks were laid out in Coefficients.
-                     if First >= Coefficients'First and then First <= Coefficients'Last - 63
+                     if First >= Coefficients'First and then Wide (First) <= Wide (Coefficients'Last) - 63
                        and then First <= Natural'Last - 64
                      then
                         IDCT (Coefficients, First, C (K).Table, Samples);
