@@ -815,7 +815,8 @@ package body Pictura.JPEG with SPARK_Mode is
                return;   --  cannot be: the blocks were laid out inside Coefficients
             end if;
             if not H.Progressive then
-               --  Baseline (jdhuff.c decode_mcu).
+               --  A baseline block: its DC difference, then its AC run-lengths, as
+               --  jdhuff.c decode_mcu reads them.
                Decode_Huffman (Data, R, T.DC (C (K).DC_Table), S);
                if S < 0 or else S > 15 then
                   return;
