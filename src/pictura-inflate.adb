@@ -350,13 +350,94 @@ package body Pictura.Inflate with SPARK_Mode is
    with Pre  => Data'Last <= Max_Input and then Valid (Data, R),
         Post => Valid (Data, R)
    is
-      NLen, NDist, NCode, V, Repeat : Natural;
+      NLen, NDist, NCode : Natural;
       Lengths : Length_Array := [others => 0];
       Lencode : Huffman;
       Left    : Integer;
-      Symbol  : Integer;
       Index   : Natural := 0;
-      Fill    : Code_Length;
+
+      --  The code-length code (3.2.7): NCode lengths of 3 bits, in Order,
+      --  built into Lencode, which must be complete.
+      procedure Read_Code_Length_Code
+      with Pre  => Data'Last <= Max_Input and then Valid (Data, R) and then NCode <= 19,   --  for the prover
+           Post => Valid (Data, R)
+      is
+         V : Natural;
+      begin
+         for K in 0 .. NCode - 1 loop
+            pragma Loop_Invariant (Valid (Data, R));
+            Get_Bits (Data, R, 3, V);
+            Lengths (Order (K)) := V;
+         end loop;
+         Build (Lencode, Lengths, 0, 19, Left);
+         if R.Failed then
+            Result := Truncated;
+         elsif Left /= 0 then
+            Result := Malformed;   --  the code-length code must be complete
+         else
+            Result := Ok;
+         end if;
+      end Read_Code_Length_Code;
+
+      --  The NLen + NDist code lengths, read through Lencode: 0 to 15 is a
+      --  length, 16 repeats the last one 3 to 6 times, 17 and 18 give a run
+      --  of zeros (3 to 10, 11 to 138).
+      procedure Read_Lengths
+      with Pre  => Data'Last <= Max_Input and then Valid (Data, R)   --  for the prover
+                     and then NLen <= 286 and then NDist <= 30,
+           Post => Valid (Data, R)
+      is
+         V, Repeat : Natural;
+         Symbol    : Integer;
+         Fill      : Code_Length;
+      begin
+         Lengths := [others => 0];
+         Index := 0;
+         while Index < NLen + NDist loop
+            pragma Loop_Invariant (Valid (Data, R) and then Index < NLen + NDist);
+            pragma Loop_Variant (Increases => Index);
+            Decode (Data, R, Lencode, Symbol);
+            if R.Failed then
+               Result := Truncated;
+               return;
+            elsif Symbol < 0 or else Symbol > 18 then
+               Result := Malformed;
+               return;
+            elsif Symbol < 16 then
+               Lengths (Index) := Symbol;
+               Index := Index + 1;
+            else
+               if Symbol = 16 then
+                  if Index = 0 then
+                     Result := Malformed;   --  nothing to repeat
+                     return;
+                  end if;
+                  Fill := Lengths (Index - 1);
+                  Get_Bits (Data, R, 2, V);
+                  Repeat := 3 + V;
+               elsif Symbol = 17 then
+                  Fill := 0;
+                  Get_Bits (Data, R, 3, V);
+                  Repeat := 3 + V;
+               else
+                  Fill := 0;
+                  Get_Bits (Data, R, 7, V);
+                  Repeat := 11 + V;
+               end if;
+               if Repeat > NLen + NDist - Index then
+                  Result := Malformed;
+                  return;
+               end if;
+               for K in 1 .. Repeat loop
+                  pragma Loop_Invariant (Index = Index'Loop_Entry + K - 1);
+                  Lengths (Index) := Fill;
+                  Index := Index + 1;
+               end loop;
+            end if;
+         end loop;
+         Result := Ok;
+      end Read_Lengths;
+
    begin
       Lit := (others => <>);
       Dist := (others => <>);
@@ -374,63 +455,14 @@ package body Pictura.Inflate with SPARK_Mode is
          return;
       end if;
 
-      for K in 0 .. NCode - 1 loop
-         pragma Loop_Invariant (Valid (Data, R));
-         Get_Bits (Data, R, 3, V);
-         Lengths (Order (K)) := V;
-      end loop;
-      Build (Lencode, Lengths, 0, 19, Left);
-      if R.Failed then
-         Result := Truncated;
-         return;
-      elsif Left /= 0 then
-         Result := Malformed;   --  the code-length code must be complete
+      Read_Code_Length_Code;
+      if Result /= Ok then
          return;
       end if;
-
-      Lengths := [others => 0];
-      while Index < NLen + NDist loop
-         pragma Loop_Invariant (Valid (Data, R) and then Index < NLen + NDist);
-         pragma Loop_Variant (Increases => Index);
-         Decode (Data, R, Lencode, Symbol);
-         if R.Failed then
-            Result := Truncated;
-            return;
-         elsif Symbol < 0 or else Symbol > 18 then
-            Result := Malformed;
-            return;
-         elsif Symbol < 16 then
-            Lengths (Index) := Symbol;
-            Index := Index + 1;
-         else
-            if Symbol = 16 then
-               if Index = 0 then
-                  Result := Malformed;   --  nothing to repeat
-                  return;
-               end if;
-               Fill := Lengths (Index - 1);
-               Get_Bits (Data, R, 2, V);
-               Repeat := 3 + V;
-            elsif Symbol = 17 then
-               Fill := 0;
-               Get_Bits (Data, R, 3, V);
-               Repeat := 3 + V;
-            else
-               Fill := 0;
-               Get_Bits (Data, R, 7, V);
-               Repeat := 11 + V;
-            end if;
-            if Repeat > NLen + NDist - Index then
-               Result := Malformed;
-               return;
-            end if;
-            for K in 1 .. Repeat loop
-               pragma Loop_Invariant (Index = Index'Loop_Entry + K - 1);
-               Lengths (Index) := Fill;
-               Index := Index + 1;
-            end loop;
-         end if;
-      end loop;
+      Read_Lengths;
+      if Result /= Ok then
+         return;
+      end if;
 
       if Lengths (256) = 0 then
          Result := Malformed;   --  no end-of-block code
