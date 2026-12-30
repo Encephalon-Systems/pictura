@@ -1,4 +1,6 @@
 with Interfaces;
+with Pictura.Blending;
+with Pictura.WebP.Lossy;
 
 package body Pictura.WebP with SPARK_Mode is
 
@@ -16,10 +18,101 @@ package body Pictura.WebP with SPARK_Mode is
       and then Data (I + 3) = Character'Pos (Tag (Tag'First + 3)))
    with Pre => Tag'Length = 4 and then I in Data'Range and then I <= Data'Last - 3;
 
+   --  A VP8 frame's header (RFC 6386, section 9.1): a three-byte tag (a
+   --  key frame, a version up to 3, shown, the first partition's size),
+   --  the start code 9D 01 2A, then 14 bits of width and of height, each
+   --  with two bits of scale that a decoder ignores.
+   procedure Read_Frame_Header
+     (Data     : Byte_Array;
+      H        : in out Header;
+      Extended : Boolean;
+      Canvas_W, Canvas_H : Natural;
+      Result   : out Status)
+   with Pre  => H.First >= Data'First and then H.Last <= Data'Last and then H.Last - H.First >= 9
+                and then H.First <= H.Last and then H.Last <= Max_Input
+                and then (if H.Alpha_Chunk then H.Alpha_First <= H.Alpha_Last and then H.Alpha_Last <= Max_Input
+                          and then H.Alpha_First >= Data'First and then H.Alpha_Last <= Data'Last)
+                and then not H.Animated and then H.Loops < 2**16,
+        Post => (if Result = Ok then Valid (H) and then Within (H, Data))
+                and then H.First = H.First'Old and then H.Last = H.Last'Old
+                and then not H.Animated and then H.Loops = H.Loops'Old
+   is
+      B    : constant Natural := H.First;
+      Tag  : constant Natural := Natural (Data (B)) + 256 * Natural (Data (B + 1)) + 65_536 * Natural (Data (B + 2));
+   begin
+      if Tag mod 2 /= 0 or else Tag / 2 mod 8 > 3 or else Tag / 16 mod 2 = 0
+        or else Tag / 32 >= H.Last - H.First + 1
+      then
+         Result := Malformed;   --  not a key frame, an unknown version, hidden, or too long a partition
+         return;
+      end if;
+      if Data (B + 3) /= 16#9D# or else Data (B + 4) /= 16#01# or else Data (B + 5) /= 16#2A# then
+         Result := Malformed;
+         return;
+      end if;
+      H.Width := (Natural (Data (B + 6)) + 256 * Natural (Data (B + 7))) mod 16_384;
+      H.Height := (Natural (Data (B + 8)) + 256 * Natural (Data (B + 9))) mod 16_384;
+      if H.Width = 0 or else H.Height = 0 then
+         Result := Malformed;
+         return;
+      end if;
+      if Extended and then (Canvas_W /= H.Width or else Canvas_H /= H.Height) then
+         Result := Malformed;   --  the canvas and the image must agree
+         return;
+      end if;
+      if H.Width * H.Height > Max_Pixels then
+         Result := Too_Large;
+         return;
+      end if;
+      Result := Ok;
+   end Read_Frame_Header;
+
+   --  A VP8L bitstream's header: a signature, then 14 bits of width - 1,
+   --  14 of height - 1, the alpha hint and a version of 0.
+   procedure Read_Lossless_Header
+     (Data     : Byte_Array;
+      H        : in out Header;
+      Extended : Boolean;
+      Canvas_W, Canvas_H : Natural;
+      Result   : out Status)
+   with Pre  => H.First >= Data'First and then H.Last <= Data'Last and then H.Last - H.First >= 4
+                and then H.First <= H.Last and then H.Last <= Max_Input
+                and then not H.Alpha_Chunk and then not H.Animated and then not H.Lossy and then H.Loops = 0,
+        Post => (if Result = Ok then Valid (H) and then Within (H, Data))
+                and then H.First = H.First'Old and then H.Last = H.Last'Old
+                and then not H.Alpha_Chunk and then not H.Animated
+   is
+      B : constant Natural := H.First;
+      B1 : constant Natural := Natural (Data (B + 1));
+      B2 : constant Natural := Natural (Data (B + 2));
+      B3 : constant Natural := Natural (Data (B + 3));
+      B4 : constant Natural := Natural (Data (B + 4));
+   begin
+      if Data (B) /= 16#2F# or else B4 / 32 /= 0 then
+         Result := Malformed;
+         return;
+      end if;
+      H.Width := 1 + B1 + 256 * (B2 mod 64);
+      H.Height := 1 + B2 / 64 + 4 * B3 + 1024 * (B4 mod 16);
+      pragma Assert (H.Width in 1 .. 16_384 and then H.Height in 1 .. 16_384);
+      if not Extended then
+         H.Alpha := B4 / 16 mod 2 = 1;
+      elsif Canvas_W /= H.Width or else Canvas_H /= H.Height then
+         Result := Malformed;   --  the canvas and the image must agree
+         return;
+      end if;
+      if Long_Long_Integer (H.Width) * Long_Long_Integer (H.Height) > Max_Pixels then
+         Result := Too_Large;
+         return;
+      end if;
+      Result := Ok;
+   end Read_Lossless_Header;
+
    procedure Read_Header (Data : Byte_Array; H : out Header; Result : out Status) is
       Limit    : Natural;   --  the last byte of the RIFF chunk
       Pos      : Natural;
       Extended : Boolean := False;
+      Bad_Alpha : Boolean := False;   --  an ALPH chunk too short to hold a plane
       Canvas_W, Canvas_H : Natural := 0;
    begin
       H := (others => <>);
@@ -40,6 +133,12 @@ package body Pictura.WebP with SPARK_Mode is
       Pos := Data'First + 12;
       loop
          pragma Loop_Invariant (Pos >= Data'First + 12 and then Limit <= Data'Last);
+         pragma Loop_Invariant (if H.Alpha_Chunk then H.Alpha_First <= H.Alpha_Last
+                                and then H.Alpha_First >= Data'First and then H.Alpha_Last <= Limit);
+         pragma Loop_Invariant (not H.Lossy and then H.Loops = 0
+                                and then (if H.Animated then Extended and then Canvas_W in 1 .. Max_Side
+                                          and then Canvas_H in 1 .. Max_Side
+                                          and then Canvas_W * Canvas_H <= Max_Pixels));
          pragma Loop_Variant (Increases => Pos);
          if Pos > Limit or else Limit - Pos < 7 then
             Result := Truncated;   --  no image chunk
@@ -49,7 +148,10 @@ package body Pictura.WebP with SPARK_Mode is
             Size  : constant Long_Long_Integer := Le32 (Data, Pos + 4);
             First : constant Natural := Pos + 8;
          begin
-            if Is_Tag (Data, Pos, "VP8L") then
+            if H.Animated and then (Is_Tag (Data, Pos, "VP8L") or else Is_Tag (Data, Pos, "VP8 ")) then
+               Result := Malformed;   --  an animation's images are in its frames
+               return;
+            elsif Is_Tag (Data, Pos, "VP8L") then
                if Size < 5 or else Long_Long_Integer (First) + Size - 1 > Long_Long_Integer (Limit) then
                   Result := (if Size < 5 then Malformed else Truncated);
                   return;
@@ -57,17 +159,66 @@ package body Pictura.WebP with SPARK_Mode is
                H.First := First;
                H.Last := Natural (Long_Long_Integer (First) + Size - 1);
                exit;
-            elsif Is_Tag (Data, Pos, "VP8 ") or else Is_Tag (Data, Pos, "ANIM") or else Is_Tag (Data, Pos, "ANMF")
-            then
-               Result := Unsupported;   --  lossy, or an animation
-               return;
-            elsif Is_Tag (Data, Pos, "VP8X") then
-               if Size < 10 or else First + 9 > Limit then
+            elsif Is_Tag (Data, Pos, "VP8 ") then
+               if Size < 10 or else Long_Long_Integer (First) + Size - 1 > Long_Long_Integer (Limit) then
                   Result := (if Size < 10 then Malformed else Truncated);
                   return;
                end if;
-               if Data (First) / 2 mod 2 = 1 then
-                  Result := Unsupported;   --  the animation flag
+               H.Lossy := True;
+               H.First := First;
+               H.Last := Natural (Long_Long_Integer (First) + Size - 1);
+               exit;
+            elsif Is_Tag (Data, Pos, "ANIM") then
+               --  The animation's parameters (a background colour, then the
+               --  loop count); its frames follow.
+               if not H.Animated or else Size < 6 then
+                  Result := Malformed;
+                  return;
+               elsif Long_Long_Integer (First) + Size - 1 > Long_Long_Integer (Limit) then
+                  Result := Truncated;
+                  return;
+               end if;
+               declare
+                  Next : constant Long_Long_Integer := Long_Long_Integer (First) + Size + Size mod 2;
+               begin
+                  if Next + 7 > Long_Long_Integer (Limit) then
+                     Result := Truncated;   --  no frames
+                     return;
+                  end if;
+                  H.Loops := Natural (Data (First + 4)) + 256 * Natural (Data (First + 5));
+                  H.First := Natural (Next);
+                  H.Last := Limit;
+                  H.Width := Canvas_W;
+                  H.Height := Canvas_H;
+                  H.Alpha_Chunk := False;
+                  H.Alpha_First := 0;
+                  H.Alpha_Last := 0;
+                  pragma Assert (H.Width in 1 .. Max_Side and then H.Height in 1 .. Max_Side);
+                  pragma Assert (H.Width * H.Height <= Max_Pixels);
+                  pragma Assert (H.First <= H.Last and then H.Last <= Max_Input and then H.Loops < 2**16);
+                  pragma Assert (not H.Lossy and then not H.Alpha_Chunk);
+                  pragma Assert (Within (H, Data));
+               end;
+               Result := Ok;
+               return;
+            elsif Is_Tag (Data, Pos, "ANMF") then
+               Result := Malformed;   --  a frame before ANIM, or in a file not animated
+               return;
+            elsif Extended and then Is_Tag (Data, Pos, "ALPH") then
+               --  The last before the image is the one libwebp uses.
+               if Long_Long_Integer (First) + Size - 1 > Long_Long_Integer (Limit) then
+                  Result := Truncated;
+                  return;
+               end if;
+               Bad_Alpha := Size < 2;
+               H.Alpha_Chunk := Size >= 2;
+               if Size >= 2 then
+                  H.Alpha_First := First;
+                  H.Alpha_Last := Natural (Long_Long_Integer (First) + Size - 1);
+               end if;
+            elsif Is_Tag (Data, Pos, "VP8X") then
+               if Size < 10 or else First + 9 > Limit then
+                  Result := (if Size < 10 then Malformed else Truncated);
                   return;
                end if;
                Extended := True;
@@ -76,6 +227,16 @@ package body Pictura.WebP with SPARK_Mode is
                            + 65_536 * Natural (Data (First + 6));
                Canvas_H := 1 + Natural (Data (First + 7)) + 256 * Natural (Data (First + 8))
                            + 65_536 * Natural (Data (First + 9));
+               if Data (First) / 2 mod 2 = 1 then
+                  --  The animation flag.
+                  if Canvas_W > Max_Side or else Canvas_H > Max_Side
+                    or else Canvas_W * Canvas_H > Max_Pixels
+                  then
+                     Result := Too_Large;
+                     return;
+                  end if;
+               end if;
+               H.Animated := Data (First) / 2 mod 2 = 1;
             end if;
             --  The next chunk: its payload is padded to an even length.
             if Long_Long_Integer (First) + Size + Size mod 2 > Long_Long_Integer (Limit) + 1 then
@@ -86,33 +247,19 @@ package body Pictura.WebP with SPARK_Mode is
          end;
       end loop;
 
-      --  The bitstream's header: a signature, then 14 bits of width - 1,
-      --  14 of height - 1, the alpha hint and a version of 0.
-      declare
-         B : constant Natural := H.First;
-         B1 : constant Natural := Natural (Data (B + 1));
-         B2 : constant Natural := Natural (Data (B + 2));
-         B3 : constant Natural := Natural (Data (B + 3));
-         B4 : constant Natural := Natural (Data (B + 4));
-      begin
-         if Data (B) /= 16#2F# or else B4 / 32 /= 0 then
+      if H.Lossy then
+         if H.Animated then
+            Result := Malformed;   --  cannot be: an animation's images are in its frames
+            return;
+         end if;
+         Read_Frame_Header (Data, H, Extended, Canvas_W, Canvas_H, Result);
+         if Result = Ok and then Bad_Alpha then
             Result := Malformed;
-            return;
          end if;
-         H.Width := 1 + B1 + 256 * (B2 mod 64);
-         H.Height := 1 + B2 / 64 + 4 * B3 + 1024 * (B4 mod 16);
-         if not Extended then
-            H.Alpha := B4 / 16 mod 2 = 1;
-         elsif Canvas_W /= H.Width or else Canvas_H /= H.Height then
-            Result := Malformed;   --  the canvas and the image must agree
-            return;
-         end if;
-      end;
-      if H.Width * H.Height > Max_Pixels then
-         Result := Too_Large;
          return;
       end if;
-      Result := Ok;
+      H.Alpha_Chunk := False;   --  a lossless image's own alpha is in its bitstream
+      Read_Lossless_Header (Data, H, Extended, Canvas_W, Canvas_H, Result);
    end Read_Header;
 
    --  -------------------------------------------------------------- VP8L
@@ -261,20 +408,26 @@ package body Pictura.WebP with SPARK_Mode is
 
    function LL (N : Integer) return Long_Long_Integer is (Long_Long_Integer (N));
 
-   procedure Decode
+   --  A VP8L image stream from Data (Start), of H's size, into Pixels
+   --  (Pixels'First ..) as ARGB: the whole bitstream, Start past its
+   --  header, or an ALPH chunk's (Start past its own header byte).
+   procedure Decode_Lossless
      (Data   : Byte_Array;
       H      : Header;
-      Image  : in out Byte_Array;
+      Start  : Natural;
       Pixels : in out Pixel_Array;
       Codes  : in out Code_Array;
       Result : out Status)
+   with Pre => Data'Last <= Max_Input and then Valid (H)
+               and then H.First >= Data'First and then H.Last <= Data'Last and then Start >= H.First
+               and then Pixels'Last < Natural'Last and then Codes'Last < Natural'Last
    is
       Width  : constant Positive range 1 .. Max_Side := Natural'Min (Natural'Max (H.Width, 1), Max_Side);
       Height : constant Positive range 1 .. Max_Side := Natural'Min (Natural'Max (H.Height, 1), Max_Side);
 
       --  The bits, low first, from the byte after the bitstream's header.
       subtype Byte_Position is Natural range H.First .. H.Last + 1;
-      Byte_At : Byte_Position := Natural'Min (H.First + 5, H.Last + 1);
+      Byte_At : Byte_Position := Natural'Min (Start, H.Last + 1);
       Bit_At  : Natural range 0 .. 7 := 0;
       Ended   : Boolean := False;   --  a read past the bitstream's end
 
@@ -941,7 +1094,7 @@ package body Pictura.WebP with SPARK_Mode is
       Image_Cache : Natural := 0;
    begin
       Result := Ok;
-      if Image'Length < Image_Size (H) or else Pixels'Length < Pixels_Size (H) or else Codes'Length < Group_Size
+      if Pixels'Length < Pixels_Size (H) or else Codes'Length < Group_Size
         or else Pixels'Last - Pixels'First < Width * Height
       then
          Result := Too_Small;
@@ -1067,21 +1220,541 @@ package body Pictura.WebP with SPARK_Mode is
       end if;
       if Failed then
          Result := Why;
+      end if;
+   end Decode_Lossless;
+
+   --  A lossy image's alpha plane (RFC 9649, section 5.2.3), into Image's
+   --  alpha bytes: a header byte (reserved bits, preprocessing, filter,
+   --  compression), the plane raw or as a VP8L stream's green, then each
+   --  sample's prediction from its neighbours added back.
+   procedure Decode_Alpha
+     (Data   : Byte_Array;
+      H      : Header;
+      Image  : in out Byte_Array;
+      Pixels : in out Pixel_Array;
+      Codes  : in out Code_Array;
+      Result : out Status)
+   with Pre => Data'Last <= Max_Input and then Valid (H) and then Within (H, Data) and then H.Alpha_Chunk
+               and then Image'Last < Natural'Last and then Pixels'Last < Natural'Last
+               and then Codes'Last < Natural'Last
+   is
+      Width  : constant Positive range 1 .. Max_Side := Natural'Min (Natural'Max (H.Width, 1), Max_Side);
+      Height : constant Positive range 1 .. Max_Side := Natural'Min (Natural'Max (H.Height, 1), Max_Side);
+      Head   : constant Natural := Natural (Data (H.Alpha_First));
+      Method : constant Natural := Head mod 4;
+      Filter : constant Natural := Head / 4 mod 4;
+
+      function At_A (X, Y : Natural) return Long_Long_Integer is
+        (LL (Image'First) + 4 * (LL (Y) * LL (Width) + LL (X)) + 3)
+      with Pre => X < Width and then Y < Height;
+
+      function Get (X, Y : Natural) return Natural is
+        (if At_A (X, Y) <= LL (Image'Last) then Natural (Image (Natural (At_A (X, Y)))) else 0)
+      with Pre => X < Width and then Y < Height;
+   begin
+      Result := Ok;
+      if H.Alpha_Last = H.Alpha_First or else Method > 1 or else Head / 16 mod 4 > 1 or else Head / 64 /= 0 then
+         Result := Malformed;
+         return;
+      end if;
+      if LL (Image'Length) < 4 * LL (Width) * LL (Height) then
+         Result := Too_Small;   --  cannot be: Decode checked
          return;
       end if;
 
-      for K in 0 .. Width * Height - 1 loop
-         if Pixels'Last - Pixels'First >= K and then Image'Length / 4 > K then
-            declare
-               P : constant Pixel := Pixels (Pixels'First + K);
-            begin
-               Image (Image'First + 4 * K) := Byte (Red (P));
-               Image (Image'First + 4 * K + 1) := Byte (Green (P));
-               Image (Image'First + 4 * K + 2) := Byte (Blue (P));
-               Image (Image'First + 4 * K + 3) := Byte (Alpha (P));
-            end;
+      if Method = 0 then
+         if LL (H.Alpha_Last) - LL (H.Alpha_First) < LL (Width) * LL (Height) then
+            Result := Truncated;
+            return;
          end if;
+         for Y in 0 .. Height - 1 loop
+            for X in 0 .. Width - 1 loop
+               declare
+                  From : constant Long_Long_Integer := LL (H.Alpha_First) + 1 + LL (Y) * LL (Width) + LL (X);
+               begin
+                  if At_A (X, Y) <= LL (Image'Last) and then From <= LL (H.Alpha_Last) then
+                     Image (Natural (At_A (X, Y))) := Data (Natural (From));
+                  end if;
+               end;
+            end loop;
+         end loop;
+      else
+         declare
+            A : constant Header :=
+              (Width => Width, Height => Height, Alpha => True, Lossy => False,
+               First => H.Alpha_First, Last => H.Alpha_Last, Alpha_Chunk => False,
+               Alpha_First => 0, Alpha_Last => 0, Animated => False, Loops => 0);
+         begin
+            if Pixels'Length < Pixels_Size (A) then
+               Result := Too_Small;   --  cannot be: Pixels_Size (H) is at least as large
+               return;
+            end if;
+            Decode_Lossless (Data, A, H.Alpha_First + 1, Pixels, Codes, Result);
+            if Result /= Ok then
+               return;
+            end if;
+            for Y in 0 .. Height - 1 loop
+               for X in 0 .. Width - 1 loop
+                  declare
+                     From : constant Long_Long_Integer := LL (Pixels'First) + LL (Y) * LL (Width) + LL (X);
+                  begin
+                     if At_A (X, Y) <= LL (Image'Last) and then From <= LL (Pixels'Last) then
+                        Image (Natural (At_A (X, Y))) := Byte (Green (Pixels (Natural (From))));
+                     end if;
+                  end;
+               end loop;
+            end loop;
+         end;
+      end if;
+
+      --  The filter undone, each sample's neighbours already restored:
+      --  horizontal (from the left), vertical (from above) or gradient
+      --  (left + above - above-left, clamped). The first row is always
+      --  predicted from the left, the first column from above, and the
+      --  first sample from 0.
+      if Filter > 0 then
+         for Y in 0 .. Height - 1 loop
+            for X in 0 .. Width - 1 loop
+               declare
+                  Pred : Natural;
+               begin
+                  if X = 0 and then Y = 0 then
+                     Pred := 0;
+                  elsif Y = 0 then
+                     Pred := Get (X - 1, 0);
+                  elsif X = 0 then
+                     Pred := Get (0, Y - 1);
+                  elsif Filter = 1 then
+                     Pred := Get (X - 1, Y);
+                  elsif Filter = 2 then
+                     Pred := Get (X, Y - 1);
+                  else
+                     Pred := Clamp (Get (X - 1, Y) + Get (X, Y - 1) - Get (X - 1, Y - 1));
+                  end if;
+                  if At_A (X, Y) <= LL (Image'Last) then
+                     Image (Natural (At_A (X, Y))) := Image (Natural (At_A (X, Y))) + Byte (Pred mod 256);
+                  end if;
+               end;
+            end loop;
+         end loop;
+      end if;
+   end Decode_Alpha;
+
+   --  A still image, or one frame of an animation, into Image (Image'First
+   --  ..) at its own size.
+   procedure Decode_Still
+     (Data   : Byte_Array;
+      H      : Header;
+      Image  : in out Byte_Array;
+      Pixels : in out Pixel_Array;
+      Codes  : in out Code_Array;
+      Result : out Status)
+   with Pre => Data'Last <= Max_Input and then Valid (H) and then Within (H, Data) and then not H.Animated
+               and then Image'Last < Natural'Last and then Pixels'Last < Natural'Last
+               and then Codes'Last < Natural'Last
+   is
+      Count : constant Natural := Natural'Min (H.Width * H.Height, Max_Pixels);
+   begin
+      if Image'Length < Image_Size (H) or else Pixels'Length < Pixels_Size (H) or else Codes'Length < Group_Size
+      then
+         Result := Too_Small;
+         return;
+      end if;
+      if not H.Lossy then
+         Decode_Lossless (Data, H, Natural'Min (H.First + 5, H.Last + 1), Pixels, Codes, Result);
+         if Result /= Ok then
+            return;
+         end if;
+         for K in 0 .. Count - 1 loop
+            if Pixels'Last - Pixels'First >= K and then Image'Length / 4 > K then
+               declare
+                  P : constant Pixel := Pixels (Pixels'First + K);
+               begin
+                  Image (Image'First + 4 * K) := Byte (Red (P));
+                  Image (Image'First + 4 * K + 1) := Byte (Green (P));
+                  Image (Image'First + 4 * K + 2) := Byte (Blue (P));
+                  Image (Image'First + 4 * K + 3) := Byte (Alpha (P));
+               end;
+            end if;
+         end loop;
+      else
+         if H.Alpha_Chunk then
+            Decode_Alpha (Data, H, Image, Pixels, Codes, Result);
+            if Result /= Ok then
+               return;
+            end if;
+         else
+            for K in 0 .. Count - 1 loop
+               if Image'Length / 4 > K then
+                  Image (Image'First + 4 * K + 3) := 255;
+               end if;
+            end loop;
+         end if;
+         if H.Last - H.First < 9 then
+            Result := Malformed;   --  cannot be: Read_Header checked
+            return;
+         end if;
+         Lossy.Decode (Data, H.First, H.Last, H.Width, H.Height, Image, Pixels, Result);
+      end if;
+   end Decode_Still;
+
+   --  ------------------------------------------------------------ animation
+
+   function Le24 (Data : Byte_Array; I : Natural) return Natural is
+     (Natural (Data (I)) + 256 * Natural (Data (I + 1)) + 65_536 * Natural (Data (I + 2)))
+   with Pre  => I in Data'Range and then I <= Data'Last - 2,
+        Post => Le24'Result < 2**24;
+
+   --  The next frame from Data (Pos ..), passing over other chunks: its
+   --  rectangle and timing in F, its bitstream as a still image's header in
+   --  S, and Next past its chunk. Found is False at the end of H's chunks.
+   --  As libwebp reads a frame: an ALPH chunk (the first, if more) and a
+   --  VP8 chunk, or a VP8L chunk; the frame's size is its bitstream's.
+   procedure Read_Frame
+     (Data   : Byte_Array;
+      H      : Header;
+      Pos    : Natural;
+      F      : out Frame;
+      S      : out Header;
+      Next   : out Natural;
+      Found  : out Boolean;
+      Result : out Status)
+   with Pre  => Data'Last <= Max_Input and then Valid (H) and then Within (H, Data) and then H.Animated,
+        Post => (if Result = Ok and then Found
+                 then Valid (S) and then Within (S, Data) and then not S.Animated
+                      and then F.Width = S.Width and then F.Height = S.Height
+                      and then F.Width in 1 .. H.Width and then F.Height in 1 .. H.Height
+                      and then F.Left <= H.Width - F.Width and then F.Top <= H.Height - F.Height)
+   is
+      P : Natural := Pos;
+   begin
+      F := (others => <>);
+      S := (others => <>);
+      Next := Pos;
+      Found := False;
+      Result := Ok;
+      loop
+         pragma Loop_Invariant (P >= Pos and then not Found and then Result = Ok);
+         pragma Loop_Variant (Increases => P);
+         if P < H.First or else P > H.Last or else H.Last - P < 7 then
+            return;   --  no more chunks
+         end if;
+         declare
+            Size  : constant Long_Long_Integer := Le32 (Data, P + 4);
+            First : constant Natural := P + 8;
+            Stop  : constant Long_Long_Integer := Long_Long_Integer (First) + Size - 1;   --  its last byte
+         begin
+            if Stop > Long_Long_Integer (H.Last) then
+               Result := Truncated;
+               return;
+            end if;
+            if Is_Tag (Data, P, "ANMF") then
+               if Size < 16 + 8 then
+                  Result := Malformed;
+                  return;
+               end if;
+               declare
+                  Last_Byte : constant Natural := Natural (Stop);
+                  Q         : Natural := First + 16;   --  its first chunk
+                  Flags     : constant Natural := Natural (Data (First + 15));
+               begin
+                  F.Left := 2 * Le24 (Data, First);
+                  F.Top := 2 * Le24 (Data, First + 3);
+                  F.Duration := Le24 (Data, First + 12);
+                  F.Blend := Flags / 2 mod 2 = 0;
+                  F.Disposal := (if Flags mod 2 = 1 then Background else None);
+
+                  if Is_Tag (Data, Q, "ALPH") then
+                     declare
+                        A_Size : constant Long_Long_Integer := Le32 (Data, Q + 4);
+                        A_Last : constant Long_Long_Integer := Long_Long_Integer (Q) + 8 + A_Size - 1;
+                     begin
+                        if A_Last > Long_Long_Integer (Last_Byte) then
+                           Result := Truncated;
+                           return;
+                        elsif A_Size < 2 then
+                           Result := Malformed;
+                           return;
+                        end if;
+                        S.Alpha_Chunk := True;
+                        S.Alpha_First := Q + 8;
+                        S.Alpha_Last := Natural (A_Last);
+                        if A_Last + 1 + A_Size mod 2 + 7 > Long_Long_Integer (Last_Byte) then
+                           Result := Malformed;   --  no image after it
+                           return;
+                        end if;
+                        Q := Natural (A_Last + 1 + A_Size mod 2);
+                     end;
+                  end if;
+
+                  declare
+                     I_Size : constant Long_Long_Integer := Le32 (Data, Q + 4);
+                     I_Last : constant Long_Long_Integer := Long_Long_Integer (Q) + 8 + I_Size - 1;
+                  begin
+                     if I_Last > Long_Long_Integer (Last_Byte) then
+                        Result := Truncated;
+                        return;
+                     end if;
+                     S.First := Q + 8;
+                     S.Last := Natural (I_Last);
+                     if Is_Tag (Data, Q, "VP8L") then
+                        if S.Alpha_Chunk or else I_Size < 5 then
+                           Result := Malformed;   --  VP8L carries its own alpha
+                           return;
+                        end if;
+                        Read_Lossless_Header (Data, S, False, 0, 0, Result);
+                        F.Has_Alpha := S.Alpha;
+                     elsif Is_Tag (Data, Q, "VP8 ") then
+                        if I_Size < 10 then
+                           Result := Malformed;
+                           return;
+                        end if;
+                        S.Lossy := True;
+                        Read_Frame_Header (Data, S, False, 0, 0, Result);
+                        F.Has_Alpha := S.Alpha_Chunk;
+                        S.Alpha := S.Alpha_Chunk;
+                     else
+                        Result := Malformed;   --  a frame with no image
+                        return;
+                     end if;
+                     if Result /= Ok then
+                        return;
+                     end if;
+                  end;
+
+                  F.Width := S.Width;
+                  F.Height := S.Height;
+                  if F.Width > H.Width or else F.Height > H.Height
+                    or else F.Left > H.Width - F.Width or else F.Top > H.Height - F.Height
+                  then
+                     Result := Malformed;   --  outside the canvas
+                     return;
+                  end if;
+                  Next := Natural (Stop + 1 + Size mod 2);
+                  Found := True;
+                  return;
+               end;
+            end if;
+            P := Natural (Stop + 1 + Size mod 2);
+         end;
       end loop;
+   end Read_Frame;
+
+   --  An image W x Height at the start of Image moved, in place, to (X0,
+   --  Y0) on a canvas CW pixels wide, and the canvas around it cleared.
+   procedure Place (Image : in out Byte_Array; W, Height, X0, Y0, CW, CH : Natural)
+   with Pre => Image'Last < Natural'Last and then CW in 1 .. Max_Side and then CH in 1 .. Max_Side
+               and then CW * CH <= Max_Pixels and then W in 1 .. CW and then Height in 1 .. CH
+               and then X0 <= CW - W and then Y0 <= CH - Height
+               and then Long_Long_Integer (Image'Length) >= 4 * Long_Long_Integer (CW) * Long_Long_Integer (CH)
+   is
+      Base : constant Long_Long_Integer := LL (Image'First);
+   begin
+      --  From the last pixel back: each moves to an index at least its own,
+      --  past every pixel not yet moved.
+      for Y in reverse 0 .. Height - 1 loop
+         for X in reverse 0 .. W - 1 loop
+            declare
+               From : constant Long_Long_Integer := Base + 4 * (LL (Y) * LL (W) + LL (X));
+               To   : constant Long_Long_Integer := Base + 4 * (LL (Y0 + Y) * LL (CW) + LL (X0 + X));
+            begin
+               if To + 3 <= LL (Image'Last) and then From + 3 <= LL (Image'Last) then
+                  for C in 0 .. 3 loop
+                     Image (Natural (To) + C) := Image (Natural (From) + C);
+                  end loop;
+               end if;
+            end;
+         end loop;
+      end loop;
+      for Y in 0 .. CH - 1 loop
+         for X in 0 .. CW - 1 loop
+            if X < X0 or else X >= X0 + W or else Y < Y0 or else Y >= Y0 + Height then
+               declare
+                  To : constant Long_Long_Integer := Base + 4 * (LL (Y) * LL (CW) + LL (X));
+               begin
+                  if To + 3 <= LL (Image'Last) then
+                     Image (Natural (To) .. Natural (To) + 3) := [others => 0];
+                  end if;
+               end;
+            end if;
+         end loop;
+      end loop;
+   end Place;
+
+   procedure Decode
+     (Data   : Byte_Array;
+      H      : Header;
+      Image  : in out Byte_Array;
+      Pixels : in out Pixel_Array;
+      Codes  : in out Code_Array;
+      Result : out Status)
+   is
+      F     : Frame;
+      S     : Header;
+      Next  : Natural;
+      Found : Boolean;
+   begin
+      if not H.Animated then
+         Decode_Still (Data, H, Image, Pixels, Codes, Result);
+         return;
+      end if;
+      if Image'Length < Image_Size (H) or else Pixels'Length < Pixels_Size (H) or else Codes'Length < Group_Size
+      then
+         Result := Too_Small;
+         return;
+      end if;
+      Read_Frame (Data, H, H.First, F, S, Next, Found, Result);
+      pragma Unreferenced (Next);   --  Decode draws the first frame only
+      if Result /= Ok then
+         return;
+      elsif not Found then
+         Result := Malformed;   --  an animation of no frames
+         return;
+      end if;
+      Decode_Still (Data, S, Image, Pixels, Codes, Result);
+      if Result = Ok then
+         Place (Image, F.Width, F.Height, F.Left, F.Top, H.Width, H.Height);
+      end if;
    end Decode;
+
+   procedure Start
+     (H      : Header;
+      A      : out Animation;
+      Canvas : in out Byte_Array;
+      Result : out Status)
+   is
+   begin
+      A := (Width => H.Width, Height => H.Height, Next => H.First, Loops => H.Loops, others => <>);
+      if Canvas'Length < Image_Size (H) then
+         Result := Too_Small;
+         return;
+      end if;
+      Canvas (Canvas'First .. Canvas'First + Image_Size (H) - 1) := [others => 0];
+      Result := Ok;
+   end Start;
+
+   procedure Next_Frame
+     (Data    : Byte_Array;
+      H       : Header;
+      A       : in out Animation;
+      Canvas  : in out Byte_Array;
+      Scratch : in out Byte_Array;
+      Pixels  : in out Pixel_Array;
+      Codes   : in out Code_Array;
+      F       : out Frame;
+      Done    : out Boolean;
+      Result  : out Status)
+   is
+      CW    : constant Positive := H.Width;
+      S     : Header;
+      Next  : Natural;
+      Found : Boolean;
+      Key   : Boolean;   --  drawn on a cleared canvas, as libwebp calls a key frame
+
+      function Full (G : Frame) return Boolean is (G.Width = H.Width and then G.Height = H.Height);
+
+      --  The canvas pixel at (X, Y).
+      function At_Canvas (X, Y : Natural) return Long_Long_Integer is
+        (LL (Canvas'First) + 4 * (LL (Y) * LL (CW) + LL (X)))
+      with Pre => X < Max_Side and then Y < Max_Side;
+   begin
+      F := (others => <>);
+      Done := False;
+      Result := Ok;
+      if A.Ended then
+         Done := True;
+         return;
+      end if;
+      if Canvas'Length < Image_Size (H) or else Scratch'Length < Image_Size (H)
+        or else Pixels'Length < Pixels_Size (H) or else Codes'Length < Group_Size
+      then
+         Result := Too_Small;
+         return;
+      end if;
+
+      if not H.Animated then
+         --  A still image: one frame, the whole canvas.
+         if A.Frames > 0 then
+            A.Ended := True;
+            Done := True;
+            return;
+         end if;
+         Decode_Still (Data, H, Canvas, Pixels, Codes, Result);
+         F := (Left => 0, Top => 0, Width => H.Width, Height => H.Height, Duration => 0, Blend => False,
+               Disposal => None, Has_Alpha => H.Alpha);
+         A.Frames := 1;
+         A.Ended := True;
+         return;
+      end if;
+
+      Read_Frame (Data, H, A.Next, F, S, Next, Found, Result);
+      if Result /= Ok or else not Found then
+         A.Ended := True;
+         Done := Result = Ok;
+         return;
+      end if;
+
+      --  The last frame disposed of.
+      if A.Frames > 0 and then A.Last.Disposal = Background and then A.Last.Top <= Max_Side
+        and then A.Last.Height <= Max_Side and then A.Last.Left <= Max_Side and then A.Last.Width <= Max_Side
+      then
+         for Y in A.Last.Top .. A.Last.Top + A.Last.Height - 1 loop
+            for X in A.Last.Left .. A.Last.Left + A.Last.Width - 1 loop
+               if X < Max_Side and then Y < Max_Side and then At_Canvas (X, Y) + 3 <= LL (Canvas'Last)
+                 and then At_Canvas (X, Y) >= LL (Canvas'First)
+               then
+                  Canvas (Natural (At_Canvas (X, Y)) .. Natural (At_Canvas (X, Y)) + 3) := [others => 0];
+               end if;
+            end loop;
+         end loop;
+      end if;
+
+      --  libwebp's key frame: the first; one that covers the canvas and
+      --  hides all of it; or one after a frame that cleared the canvas.
+      Key := A.Frames = 0
+        or else ((not F.Has_Alpha or else not F.Blend) and then Full (F))
+        or else (A.Last.Disposal = Background and then (Full (A.Last) or else A.Last_Key));
+
+      Decode_Still (Data, S, Scratch, Pixels, Codes, Result);
+      if Result /= Ok then
+         A.Ended := True;
+         return;
+      end if;
+      if Key then
+         Canvas (Canvas'First .. Canvas'First + Image_Size (H) - 1) := [others => 0];
+      end if;
+      for Y in 0 .. F.Height - 1 loop
+         for X in 0 .. F.Width - 1 loop
+            declare
+               From : constant Long_Long_Integer := LL (Scratch'First) + 4 * (LL (Y) * LL (F.Width) + LL (X));
+               To   : constant Long_Long_Integer := At_Canvas (F.Left + X, F.Top + Y);
+            begin
+               if From + 3 <= LL (Scratch'Last) and then To + 3 <= LL (Canvas'Last) then
+                  declare
+                     I : constant Natural := Natural (From);
+                     J : constant Natural := Natural (To);
+                  begin
+                     --  libwebp does not blend inside the last frame's
+                     --  rectangle when it was cleared: the frame's own
+                     --  pixel is kept there.
+                     if Key or else not F.Blend
+                       or else (A.Last.Disposal = Background
+                                and then F.Left + X >= A.Last.Left and then F.Left + X - A.Last.Left < A.Last.Width
+                                and then F.Top + Y >= A.Last.Top and then F.Top + Y - A.Last.Top < A.Last.Height)
+                     then
+                        Canvas (J .. J + 3) := Scratch (I .. I + 3);
+                     else
+                        Blending.Over (Canvas, J, Scratch (I), Scratch (I + 1), Scratch (I + 2), Scratch (I + 3));
+                     end if;
+                  end;
+               end if;
+            end;
+         end loop;
+      end loop;
+      A.Last := F;
+      A.Last_Key := Key;
+      A.Frames := (if A.Frames < Natural'Last then A.Frames + 1 else A.Frames);
+      A.Next := Next;
+   end Next_Frame;
 
 end Pictura.WebP;

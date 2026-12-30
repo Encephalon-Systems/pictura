@@ -2,14 +2,16 @@
 --  PNG uses. Stored, fixed and dynamic blocks; no preset dictionary.
 --
 --  The compressed bytes are either one span of Data or, for PNG, the data
---  of a run of IDAT chunks: the reader steps over each chunk's CRC, length
---  and type to the next IDAT. (The CRCs are checked by Pictura.PNG before
---  this runs.)
+--  of a run of IDAT chunks (or an APNG frame's fdAT chunks): the reader
+--  steps over each chunk's CRC, length and type (and an fdAT's sequence
+--  number) to the next. (The CRCs and sequence numbers are checked by
+--  Pictura.PNG before this runs.)
 package Pictura.Inflate with SPARK_Mode is
 
    type Framing is
      (Plain,        --  the bytes First .. Last of Data
-      IDAT_Chunks); --  First .. Last is the first IDAT's data; more may follow
+      IDAT_Chunks,  --  First .. Last is the first IDAT's data; more may follow
+      fdAT_Chunks); --  First .. Last is the first fdAT's data after its sequence number
 
    --  Decompress a zlib stream into Output (Output'First ..), checking its
    --  Adler-32. Produced is the number of bytes written. Output that will

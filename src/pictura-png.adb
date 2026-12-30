@@ -1,5 +1,6 @@
 with Interfaces; use Interfaces;
 with Pictura.Checksums;
+with Pictura.Blending;
 with Pictura.Inflate;
 
 package body Pictura.PNG with SPARK_Mode is
@@ -136,10 +137,6 @@ package body Pictura.PNG with SPARK_Mode is
 
    ------------------------------------------------------------------------
 
-   type Palette_Entry is record
-      R, G, B, A : Byte := 0;
-   end record;
-   type Palette is array (Natural range 0 .. 255) of Palette_Entry;
 
    --  Undo the filters of every row, in place.
    procedure Unfilter (H : Header; Scratch : in out Byte_Array; Result : out Status)
@@ -350,6 +347,81 @@ package body Pictura.PNG with SPARK_Mode is
       Result := Ok;
    end Write_Pixels;
 
+   --  A PLTE chunk's Len bytes of data at D: the colours.
+   procedure Read_PLTE
+     (Data    : Byte_Array;
+      D, Len  : Natural;
+      H       : Header;
+      Colours : in out Palette;
+      Entries : out Natural;
+      Result  : out Status)
+   with Pre  => Valid (H) and then D >= Data'First and then Data'Last <= Max_Input
+                and then Long_Long_Integer (D) + Long_Long_Integer (Len) - 1 <= Long_Long_Integer (Data'Last),
+        Post => Entries <= 256
+   is
+   begin
+      Entries := 0;
+      if H.Colour in Grey | Grey_Alpha or else Len mod 3 /= 0 or else Len = 0 or else Len > 768 then
+         Result := Malformed;
+         return;
+      end if;
+      Entries := Len / 3;
+      for K in 0 .. Entries - 1 loop
+         Colours (K) := (R => Data (D + 3 * K), G => Data (D + 3 * K + 1), B => Data (D + 3 * K + 2), A => 255);
+      end loop;
+      Result := Ok;
+   end Read_PLTE;
+
+   --  A tRNS chunk's Len bytes of data at D: the palette's alphas, or the
+   --  colour that is transparent.
+   procedure Read_tRNS
+     (Data      : Byte_Array;
+      D, Len    : Natural;
+      H         : Header;
+      Seen_PLTE : Boolean;
+      Entries   : Natural;
+      Colours   : in out Palette;
+      Has_Key   : out Boolean;
+      Key_16, Key_G16, Key_B16 : out Natural;
+      Result    : out Status)
+   with Pre  => Valid (H) and then D >= Data'First and then Data'Last <= Max_Input and then Entries <= 256
+                and then Long_Long_Integer (D) + Long_Long_Integer (Len) - 1 <= Long_Long_Integer (Data'Last),
+        Post => Key_16 < 2**16 and then Key_G16 < 2**16 and then Key_B16 < 2**16
+   is
+   begin
+      Has_Key := False;
+      Key_16 := 0;
+      Key_G16 := 0;
+      Key_B16 := 0;
+      Result := Malformed;
+      case H.Colour is
+         when Indexed =>
+            if not Seen_PLTE or else Len > Entries then
+               return;
+            end if;
+            for K in 0 .. Len - 1 loop
+               Colours (K).A := Data (D + K);
+            end loop;
+         when Grey =>
+            if Len /= 2 then
+               return;
+            end if;
+            Has_Key := True;
+            Key_16 := Natural (Data (D)) * 256 + Natural (Data (D + 1));
+         when RGB =>
+            if Len /= 6 then
+               return;
+            end if;
+            Has_Key := True;
+            Key_16 := Natural (Data (D)) * 256 + Natural (Data (D + 1));
+            Key_G16 := Natural (Data (D + 2)) * 256 + Natural (Data (D + 3));
+            Key_B16 := Natural (Data (D + 4)) * 256 + Natural (Data (D + 5));
+         when Grey_Alpha | RGBA =>
+            return;   --  these have alpha already
+      end case;
+      Result := Ok;
+   end Read_tRNS;
+
    procedure Decode
      (Data    : Byte_Array;
       Scratch : in out Byte_Array;
@@ -426,54 +498,26 @@ package body Pictura.PNG with SPARK_Mode is
                   Result := Malformed;
                   return;
                elsif Is_Type (Data, T, "PLTE") then
-                  if Seen_PLTE or else IDAT_First >= 0 or else Seen_tRNS
-                    or else H.Colour in Grey | Grey_Alpha
-                    or else Len mod 3 /= 0 or else Len = 0 or else Len > 768
-                  then
+                  if Seen_PLTE or else IDAT_First >= 0 or else Seen_tRNS then
                      Result := Malformed;
                      return;
                   end if;
                   Seen_PLTE := True;
-                  Entries := Natural (Len) / 3;
-                  for K in 0 .. Entries - 1 loop
-                     Colours (K) := (R => Data (D + 3 * K), G => Data (D + 3 * K + 1),
-                                     B => Data (D + 3 * K + 2), A => 255);
-                  end loop;
+                  Read_PLTE (Data, D, Natural (Len), H, Colours, Entries, Result);
+                  if Result /= Ok then
+                     return;
+                  end if;
                elsif Is_Type (Data, T, "tRNS") then
                   if Seen_tRNS or else IDAT_First >= 0 then
                      Result := Malformed;
                      return;
                   end if;
                   Seen_tRNS := True;
-                  case H.Colour is
-                     when Indexed =>
-                        if not Seen_PLTE or else Natural (Len) > Entries then
-                           Result := Malformed;
-                           return;
-                        end if;
-                        for K in 0 .. Natural (Len) - 1 loop
-                           Colours (K).A := Data (D + K);
-                        end loop;
-                     when Grey =>
-                        if Len /= 2 then
-                           Result := Malformed;
-                           return;
-                        end if;
-                        Has_Key := True;
-                        Key_16 := Natural (Data (D)) * 256 + Natural (Data (D + 1));
-                     when RGB =>
-                        if Len /= 6 then
-                           Result := Malformed;
-                           return;
-                        end if;
-                        Has_Key := True;
-                        Key_16 := Natural (Data (D)) * 256 + Natural (Data (D + 1));
-                        Key_G16 := Natural (Data (D + 2)) * 256 + Natural (Data (D + 3));
-                        Key_B16 := Natural (Data (D + 4)) * 256 + Natural (Data (D + 5));
-                     when Grey_Alpha | RGBA =>
-                        Result := Malformed;   --  these have alpha already
-                        return;
-                  end case;
+                  Read_tRNS (Data, D, Natural (Len), H, Seen_PLTE, Entries, Colours,
+                             Has_Key, Key_16, Key_G16, Key_B16, Result);
+                  if Result /= Ok then
+                     return;
+                  end if;
                elsif Data (T) / 32 mod 2 = 0 then
                   Result := Unsupported;   --  a critical chunk Pictura does not know
                   return;
@@ -510,5 +554,431 @@ package body Pictura.PNG with SPARK_Mode is
                        Image, Result);
       end if;
    end Decode;
+
+   --  ------------------------------------------------------------ animation
+
+   --  A chunk at Pos: its data's length, whether it is whole (else
+   --  Truncated or Malformed in Result) and its CRC.
+   procedure Read_Chunk (Data : Byte_Array; Pos : Natural; Len : out Natural; Result : out Status)
+   with Pre  => Data'Last <= Max_Input and then Pos >= Data'First and then Pos <= Data'Last + 1,
+        Post => (if Result = Ok then Pos <= Data'Last - 11 and then Len <= Data'Last - Pos - 11)
+   is
+   begin
+      Len := 0;
+      if Pos > Data'Last - 11 then
+         Result := Truncated;
+         return;
+      end if;
+      declare
+         L : constant Unsigned_32 := Big_Endian (Data, Pos);
+      begin
+         if L > 2**31 - 1 then
+            Result := Malformed;
+         elsif L > Unsigned_32 (Data'Last - Pos - 11) then
+            Result := Truncated;
+         elsif not CRC_Matches (Data, Pos, Natural (L)) then
+            Result := Bad_Checksum;
+         else
+            Len := Natural (L);
+            Result := Ok;
+         end if;
+      end;
+   end Read_Chunk;
+
+   procedure Start
+     (Data   : Byte_Array;
+      H      : Header;
+      A      : out Animation;
+      Canvas : in out Byte_Array;
+      Result : out Status)
+   is
+      Pos       : Natural := Data'First + 33;
+      Len       : Natural;
+      Seen_PLTE, Seen_tRNS, Seen_acTL : Boolean := False;
+   begin
+      A := (Width => H.Width, Height => H.Height, Next => Data'First + 33, others => <>);
+      if Canvas'Length < Image_Size (H) then
+         Result := Too_Small;
+         return;
+      end if;
+      Canvas (Canvas'First .. Canvas'First + Image_Size (H) - 1) := [others => 0];
+
+      --  The chunks before the image data.
+      loop
+         pragma Loop_Invariant (Pos >= Data'First and then Pos <= Data'Last + 1 and then Started (A, H));
+         pragma Loop_Variant (Increases => Pos);
+         Read_Chunk (Data, Pos, Len, Result);
+         if Result /= Ok then
+            return;
+         end if;
+         declare
+            T : constant Natural := Pos + 4;
+            D : constant Natural := Pos + 8;
+         begin
+            exit when Is_Type (Data, T, "IDAT");
+            if Is_Type (Data, T, "IEND") or else Is_Type (Data, T, "IHDR") then
+               Result := Malformed;   --  no image data
+               return;
+            elsif Is_Type (Data, T, "PLTE") then
+               if Seen_PLTE or else Seen_tRNS then
+                  Result := Malformed;
+                  return;
+               end if;
+               Seen_PLTE := True;
+               Read_PLTE (Data, D, Len, H, A.Colours, A.Entries, Result);
+               if Result /= Ok then
+                  return;
+               end if;
+            elsif Is_Type (Data, T, "tRNS") then
+               if Seen_tRNS then
+                  Result := Malformed;
+                  return;
+               end if;
+               Seen_tRNS := True;
+               Read_tRNS (Data, D, Len, H, Seen_PLTE, A.Entries, A.Colours,
+                          A.Has_Key, A.Key_16, A.Key_G16, A.Key_B16, Result);
+               if Result /= Ok then
+                  return;
+               end if;
+            elsif Is_Type (Data, T, "acTL") and then not Seen_acTL then
+               --  The frames and plays; a count of no frames is not an
+               --  animation, and the file is drawn as a still image.
+               Seen_acTL := True;
+               if Len /= 8 then
+                  Result := Malformed;
+                  return;
+               end if;
+               declare
+                  Count : constant Unsigned_32 := Big_Endian (Data, D);
+                  Plays : constant Unsigned_32 := Big_Endian (Data, D + 4);
+               begin
+                  if Count in 1 .. 2**31 - 1 and then Plays <= 2**31 - 1 then
+                     A.Animated := True;
+                     A.Frame_Count := Natural (Count);
+                     A.Loops := Natural (Plays);
+                  end if;
+               end;
+            end if;
+            Pos := D + Len + 4;
+         end;
+      end loop;
+      if H.Colour = Indexed and then not Seen_PLTE then
+         Result := Malformed;
+         return;
+      end if;
+      Result := Ok;
+   end Start;
+
+   procedure Next_Frame
+     (Data        : Byte_Array;
+      H           : Header;
+      A           : in out Animation;
+      Canvas      : in out Byte_Array;
+      Saved       : in out Byte_Array;
+      Frame_Image : in out Byte_Array;
+      Scratch     : in out Byte_Array;
+      F           : out Frame;
+      Done        : out Boolean;
+      Result      : out Status)
+   is
+      Size      : constant Natural := Image_Size (H);
+      Pos       : Natural := A.Next;
+      Len       : Natural;
+      Have      : Boolean := False;   --  an fcTL read, its data not yet
+      Cur       : Frame;
+      Run_First : Natural;   --  the frame's first chunk's data
+      Run_Last  : Integer;
+      Kind      : Inflate.Framing;
+
+      procedure Fail (S : Status) with Post => Result = S and then A = (A'Old with delta Ended => True) is
+      begin
+         Result := S;
+         A.Ended := True;
+      end Fail;
+
+      --  The canvas byte of pixel (X, Y), as an index into a buffer of the
+      --  canvas's size from First.
+      function At_Pixel (First, X, Y : Natural) return Long_Long_Integer is
+        (Long_Long_Integer (First) + 4 * (Long_Long_Integer (Y) * Long_Long_Integer (H.Width) + Long_Long_Integer (X)))
+      with Pre => X < Max_Side and then Y < Max_Side;
+
+      function Sequence_Ok (At_Byte : Natural) return Boolean is
+        (Big_Endian (Data, At_Byte) = Unsigned_32 (A.Sequence))
+      with Pre => At_Byte >= Data'First and then At_Byte <= Max_Input and then At_Byte + 3 <= Data'Last
+                  and then A.Sequence <= 2**30;
+
+      procedure Count_Sequence is
+      begin
+         A.Sequence := (if A.Sequence < 2**30 then A.Sequence + 1 else A.Sequence);
+      end Count_Sequence;
+   begin
+      F := (others => <>);
+      Done := False;
+      Result := Ok;
+      if A.Ended or else A.Frames >= A.Frame_Count then
+         A.Ended := True;
+         Done := True;
+         return;
+      end if;
+      if Canvas'Length < Size or else Saved'Length < Size or else Frame_Image'Length < Size
+        or else Scratch'Length < Scratch_Size (H) or else Scratch'Length = 0 or else Frame_Image'Length = 0
+      then
+         Result := Too_Small;
+         return;
+      end if;
+
+      if not A.Animated then
+         --  A still image: one frame, the whole canvas.
+         declare
+            Same : Header;
+         begin
+            Decode (Data, Scratch, Canvas, Same, Result);
+            pragma Unreferenced (Same);
+         end;
+         F := (Left => 0, Top => 0, Width => H.Width, Height => H.Height, others => <>);
+         A.Frames := 1;
+         A.Ended := True;
+         return;
+      end if;
+
+      if Pos < Data'First or else Pos > Data'Last + 1 then
+         Fail (Malformed);   --  not where Start or the last frame left off
+         return;
+      end if;
+
+      --  The next fcTL and its data: the IDATs, when it comes before them,
+      --  or the fdATs after it.
+      loop
+         pragma Loop_Invariant (Pos >= Data'First and then Pos <= Data'Last + 1 and then Started (A, H)
+                                and then not A.Ended and then A.Sequence <= 2**30
+                                and then (if Have then Cur.Width in 1 .. H.Width and then Cur.Height in 1 .. H.Height
+                                          and then Cur.Left <= H.Width - Cur.Width
+                                          and then Cur.Top <= H.Height - Cur.Height));
+         pragma Loop_Variant (Increases => Pos);
+         if Pos < Data'First then
+            Fail (Malformed);   --  cannot be
+            return;
+         end if;
+         Read_Chunk (Data, Pos, Len, Result);
+         if Result /= Ok then
+            A.Ended := True;
+            return;
+         end if;
+         declare
+            T : constant Natural := Pos + 4;
+            D : constant Natural := Pos + 8;
+         begin
+            if Is_Type (Data, T, "IEND") then
+               A.Ended := True;
+               if Have then
+                  Result := Malformed;   --  a frame with no data
+               else
+                  Done := True;
+               end if;
+               return;
+            elsif Is_Type (Data, T, "fcTL") then
+               if Have or else Len /= 26 or else not Sequence_Ok (D) then
+                  Fail (Malformed);
+                  return;
+               end if;
+               Count_Sequence;
+               declare
+                  W  : constant Unsigned_32 := Big_Endian (Data, D + 4);
+                  Ht : constant Unsigned_32 := Big_Endian (Data, D + 8);
+                  X  : constant Unsigned_32 := Big_Endian (Data, D + 12);
+                  Y  : constant Unsigned_32 := Big_Endian (Data, D + 16);
+                  Num : constant Natural := Natural (Data (D + 20)) * 256 + Natural (Data (D + 21));
+                  Den : constant Natural := Natural (Data (D + 22)) * 256 + Natural (Data (D + 23));
+                  Dispose : constant Byte := Data (D + 24);
+                  Blend   : constant Byte := Data (D + 25);
+               begin
+                  if W = 0 or else Ht = 0 or else W > Unsigned_32 (H.Width) or else Ht > Unsigned_32 (H.Height)
+                    or else X > Unsigned_32 (H.Width) - W or else Y > Unsigned_32 (H.Height) - Ht
+                    or else Dispose > 2 or else Blend > 1
+                    or else (not A.Seen_IDAT and then (X /= 0 or else Y /= 0 or else W /= Unsigned_32 (H.Width)
+                                                      or else Ht /= Unsigned_32 (H.Height)))
+                  then
+                     Fail (Malformed);   --  outside the canvas, or a default image that is not the whole canvas
+                     return;
+                  end if;
+                  Cur := (Left => Natural (X), Top => Natural (Y), Width => Natural (W), Height => Natural (Ht),
+                          Delay_Num => Num, Delay_Den => (if Den = 0 then 100 else Den),
+                          Disposal => (case Dispose is
+                                          when 0 => None,
+                                          when 1 => Background,
+                                          when others => (if A.Frames = 0 then Background else Previous)),
+                          Blend => Blend = 1);
+                  pragma Assert (Cur.Width in 1 .. H.Width and then Cur.Height in 1 .. H.Height
+                                 and then Cur.Left <= H.Width - Cur.Width and then Cur.Top <= H.Height - Cur.Height);
+                  Have := True;
+               end;
+               Pos := D + Len + 4;
+            elsif Is_Type (Data, T, "IDAT") or else Is_Type (Data, T, "fdAT") then
+               declare
+                  Frames_Chunk : constant Boolean := Is_Type (Data, T, "fdAT");
+                  P : Natural := D + Len + 4;   --  the chunk after this one
+                  L : Natural;
+               begin
+                  if Frames_Chunk then
+                     if not A.Seen_IDAT or else not Have or else Len < 4 or else not Sequence_Ok (D) then
+                        Fail (Malformed);
+                        return;
+                     end if;
+                     Count_Sequence;
+                  elsif A.Seen_IDAT then
+                     Fail (Malformed);   --  the IDATs must follow each other
+                     return;
+                  end if;
+                  --  The rest of the run, each chunk whole, with its CRC and
+                  --  sequence number.
+                  loop
+                     pragma Loop_Invariant (P >= Data'First and then P <= Data'Last + 1 and then Started (A, H)
+                                            and then A.Sequence <= 2**30 and then not A.Ended
+                                            and then P > Pos);
+                     pragma Loop_Variant (Increases => P);
+                     Read_Chunk (Data, P, L, Result);
+                     if Result /= Ok then
+                        A.Ended := True;
+                        return;
+                     end if;
+                     exit when not Is_Type (Data, P + 4, (if Frames_Chunk then "fdAT" else "IDAT"));
+                     if Frames_Chunk then
+                        if L < 4 or else not Sequence_Ok (P + 8) then
+                           Fail (Malformed);
+                           return;
+                        end if;
+                        Count_Sequence;
+                     end if;
+                     P := P + 8 + L + 4;
+                  end loop;
+                  A.Seen_IDAT := True;
+                  if Have then
+                     Run_First := (if Frames_Chunk then D + 4 else D);
+                     Run_Last := D + Len - 1;
+                     Kind := (if Frames_Chunk then Inflate.fdAT_Chunks else Inflate.IDAT_Chunks);
+                     Pos := P;
+                     exit;
+                  end if;
+                  Pos := P;   --  a default image that is not a frame, passed over
+               end;
+            elsif Is_Type (Data, T, "IHDR") then
+               Fail (Malformed);
+               return;
+            elsif Data (T) / 32 mod 2 = 0 and then not Is_Type (Data, T, "PLTE") then
+               Fail (Unsupported);   --  a critical chunk Pictura does not know
+               return;
+            else
+               Pos := D + Len + 4;
+            end if;
+         end;
+      end loop;
+
+      pragma Assert (Started (A, H));
+
+      --  The frame's own pixels, into Frame_Image.
+      declare
+         FH       : constant Header := (Width => Cur.Width, Height => Cur.Height, Depth => H.Depth,
+                                        Colour => H.Colour, Interlaced => H.Interlaced);
+         Need     : constant Natural := Scratch_Size (FH);
+         Produced : Natural;
+         Inflated : Status;
+      begin
+         if Scratch'Length < Need or else Frame_Image'Length < Image_Size (FH) or else Run_First > Run_Last + 1 then
+            Fail (Malformed);   --  cannot be: the frame is inside the canvas
+            return;
+         end if;
+         Inflate.Decompress (Data, Run_First, Run_Last, Kind,
+                             Scratch (Scratch'First .. Scratch'First + Need - 1), Produced, Inflated);
+         if Inflated = Too_Small or else (Inflated = Ok and then Produced /= Need) then
+            Fail (Malformed);
+            return;
+         elsif Inflated /= Ok then
+            Fail (Inflated);
+            return;
+         end if;
+         Unfilter (FH, Scratch, Result);
+         if Result = Ok then
+            Write_Pixels (FH, Scratch, A.Colours, A.Entries, A.Has_Key, A.Key_16, A.Key_G16, A.Key_B16,
+                          Frame_Image, Result);
+         end if;
+         if Result /= Ok then
+            A.Ended := True;
+            return;
+         end if;
+      end;
+
+      pragma Assert (Started (A, H));
+
+      --  The last frame disposed of, what this one covers kept if it will
+      --  be put back, then the frame drawn.
+      if A.Frames > 0 and then A.Last.Disposal /= None and then A.Last.Top <= Max_Side
+        and then A.Last.Height <= Max_Side and then A.Last.Left <= Max_Side and then A.Last.Width <= Max_Side
+      then
+         for Y in A.Last.Top .. A.Last.Top + A.Last.Height - 1 loop
+            for X in A.Last.Left .. A.Last.Left + A.Last.Width - 1 loop
+               if X < Max_Side and then Y < Max_Side then
+                  declare
+                     I : constant Long_Long_Integer := At_Pixel (Canvas'First, X, Y);
+                     J : constant Long_Long_Integer := At_Pixel (Saved'First, X, Y);
+                  begin
+                     if I >= Long_Long_Integer (Canvas'First) and then I + 3 <= Long_Long_Integer (Canvas'Last)
+                       and then J >= Long_Long_Integer (Saved'First) and then J + 3 <= Long_Long_Integer (Saved'Last)
+                     then
+                        if A.Last.Disposal = Background then
+                           Canvas (Natural (I) .. Natural (I) + 3) := [others => 0];
+                        else
+                           Canvas (Natural (I) .. Natural (I) + 3) := Saved (Natural (J) .. Natural (J) + 3);
+                        end if;
+                     end if;
+                  end;
+               end if;
+            end loop;
+         end loop;
+      end if;
+      for Y in Cur.Top .. Cur.Top + Cur.Height - 1 loop
+         for X in Cur.Left .. Cur.Left + Cur.Width - 1 loop
+            if X < Max_Side and then Y < Max_Side then
+               declare
+                  I : constant Long_Long_Integer := At_Pixel (Canvas'First, X, Y);
+                  J : constant Long_Long_Integer := At_Pixel (Saved'First, X, Y);
+                  K : constant Long_Long_Integer :=
+                    Long_Long_Integer (Frame_Image'First)
+                    + 4 * (Long_Long_Integer (Y - Cur.Top) * Long_Long_Integer (Cur.Width)
+                           + Long_Long_Integer (X - Cur.Left));
+               begin
+                  if I >= Long_Long_Integer (Canvas'First) and then I + 3 <= Long_Long_Integer (Canvas'Last)
+                    and then J >= Long_Long_Integer (Saved'First) and then J + 3 <= Long_Long_Integer (Saved'Last)
+                    and then K >= Long_Long_Integer (Frame_Image'First)
+                    and then K + 3 <= Long_Long_Integer (Frame_Image'Last)
+                  then
+                     declare
+                        C  : constant Natural := Natural (I);
+                        FI : constant Natural := Natural (K);
+                     begin
+                        if Cur.Disposal = Previous then
+                           Saved (Natural (J) .. Natural (J) + 3) := Canvas (C .. C + 3);
+                        end if;
+                        --  Over a transparent pixel, or with an opaque one,
+                        --  "over" is the frame's own pixel; with a
+                        --  transparent one, what is there.
+                        if not Cur.Blend or else (Frame_Image (FI + 3) /= 0 and then Canvas (C + 3) = 0) then
+                           Canvas (C .. C + 3) := Frame_Image (FI .. FI + 3);
+                        elsif Frame_Image (FI + 3) /= 0 then
+                           Blending.Over (Canvas, C, Frame_Image (FI), Frame_Image (FI + 1), Frame_Image (FI + 2),
+                                          Frame_Image (FI + 3));
+                        end if;
+                     end;
+                  end if;
+               end;
+            end if;
+         end loop;
+      end loop;
+      pragma Assert (Started (A, H));
+      F := Cur;
+      A.Last := Cur;
+      A.Frames := A.Frames + 1;
+      A.Next := Pos;
+      pragma Assert (Started (A, H));
+   end Next_Frame;
 
 end Pictura.PNG;

@@ -7,7 +7,7 @@ The images are chosen to drive every part of VP8L: tiny and odd sizes,
 transforms, the colour cache, groups of prefix codes), alpha (kept "exact"
 under alpha 0, or not), every compression method 0 to 6, and the extended
 container (VP8X, with ICC and EXIF chunks to skip). Then the files that must
-be refused: lossy (VP8), an animation, damage to the container.
+be refused: an animation, damage to the container.
 
 expected.txt: "NAME ok" (NAME.rgba holds the pixels) or "NAME refused".
 
@@ -119,14 +119,15 @@ save("tall", gradient(3, 2000))
 save("icc", gradient(20, 20), icc_profile=b"\0" * 37)
 save("exif", gradient(21, 20, alpha=True), exif=b"Exif\0\0" + b"\1" * 25)
 
-# Refused: lossy, an animation, a damaged container.
-buf = io.BytesIO()
-gradient(16, 16).save(buf, "WEBP", quality=80)
-refused("lossy", buf.getvalue())
+# An animation: Decode draws its first frame. (Its frames are tested in
+# tests/data/webp_animation, from make_webp_animation_cases.py.)
 buf = io.BytesIO()
 gradient(16, 16).save(buf, "WEBP", lossless=True, save_all=True,
                       append_images=[noise(16, 16)], duration=100)
-refused("animated", buf.getvalue())
+ok("animated", buf.getvalue())
+
+# Refused: a damaged container. (Lossy files are in tests/data/webp_lossy,
+# from make_webp_lossy_cases.py.)
 good = open(os.path.join(out, "grad_m4.webp"), "rb").read()
 refused("not_riff", b"RIFX" + good[4:])
 refused("not_webp", good[:8] + b"WEBQ" + good[12:])

@@ -187,9 +187,165 @@ procedure Test_Pictura is
       Put_Line ("PngSuite images passed:" & Passed'Image & " of" & Count'Image);
    end Test_PNG;
 
-   procedure Test_Hostile is
+   --  Every frame of a PNG file, as Play_GIF.
+   procedure Play_PNG
+     (Data    : Byte_Array;
+      Frames  : out Bytes_Access;
+      Count   : out Natural;
+      Info    : out Ada.Strings.Unbounded.Unbounded_String;
+      Loops   : out Natural;
+      Result  : out Status)
+   is
+      use Ada.Strings.Unbounded;
+      function Img (N : Natural) return String is (Ada.Strings.Fixed.Trim (N'Image, Ada.Strings.Left));
+      H      : PNG.Header;
+      A      : PNG.Animation;
+      Canvas, Saved, Own, Scratch : Bytes_Access;
+      F      : PNG.Frame;
+      Done   : Boolean;
+      Max    : Natural := 64;
+   begin
+      Frames := null;
+      Count := 0;
+      Info := Null_Unbounded_String;
+      Loops := 0;
+      PNG.Read_Header (Data, H, Result);
+      if Result /= Ok then
+         return;
+      end if;
+      declare
+         Size : constant Natural := PNG.Image_Size (H);
+      begin
+         if Size > 2**22 then
+            Max := 1;
+         end if;
+         Canvas := new Byte_Array (0 .. Size - 1);
+         Saved := new Byte_Array (0 .. Size - 1);
+         Own := new Byte_Array (0 .. Size - 1);
+         Scratch := new Byte_Array (0 .. PNG.Scratch_Size (H) - 1);
+         Frames := new Byte_Array (0 .. Max * Size - 1);
+         PNG.Start (Data, H, A, Canvas.all, Result);
+         while Result = Ok loop
+            PNG.Next_Frame (Data, H, A, Canvas.all, Saved.all, Own.all, Scratch.all, F, Done, Result);
+            exit when Done or else Result /= Ok;
+            if Count < Max then
+               Frames (Count * Size .. (Count + 1) * Size - 1) := Canvas.all;
+            end if;
+            Count := Count + 1;
+            Append (Info, Img (F.Left) & " " & Img (F.Top) & " " & Img (F.Width) & " " & Img (F.Height) & " "
+                    & Img (F.Delay_Num) & " " & Img (F.Delay_Den) & " "
+                    & Img (PNG.Disposal_Method'Pos (F.Disposal)) & " " & (if F.Blend then "1" else "0") & ASCII.LF);
+         end loop;
+         Loops := A.Loops;
+      end;
+      Free (Canvas);
+      Free (Saved);
+      Free (Own);
+      Free (Scratch);
+   end Play_PNG;
+
+   procedure Test_APNG is
+      use Ada.Strings.Unbounded;
+      Dir   : constant String := "tests/data/apng/";
+      List  : File_Type;
+      Total, Passed, Same, Tried : Natural := 0;
+   begin
+      Open (List, In_File, Dir & "expected.txt");
+      while not End_Of_File (List) loop
+         declare
+            use Ada.Strings.Fixed;
+            Line    : constant String := Get_Line (List);
+            S1      : constant Natural := Index (Line, " ");
+            Name    : constant String := Line (Line'First .. S1 - 1);
+            Refused : constant Boolean := Line (S1 + 1 .. Line'Last) = "refused";
+            Data    : constant Bytes_Access := Read (Dir & Name & ".png");
+            Frames  : Bytes_Access;
+            Count, Loops : Natural;
+            Info    : Unbounded_String;
+            Result  : Status;
+            Good    : Boolean;
+         begin
+            Play_PNG (Data.all, Frames, Count, Info, Loops, Result);
+            if Refused then
+               Good := Result /= Ok;
+            else
+               declare
+                  Want   : constant Bytes_Access := Read (Dir & Name & ".frames");
+                  Info_F : File_Type;
+                  Wanted : Unbounded_String;
+                  Want_Loops : Natural;
+               begin
+                  Open (Info_F, In_File, Dir & Name & ".info");
+                  declare
+                     L1 : constant String := Get_Line (Info_F);
+                  begin
+                     Want_Loops := Natural'Value (L1 (L1'First + 6 .. L1'Last));
+                  end;
+                  while not End_Of_File (Info_F) loop
+                     Append (Wanted, Get_Line (Info_F) & ASCII.LF);
+                  end loop;
+                  Close (Info_F);
+                  Good := Result = Ok and then Info = Wanted and then Loops = Want_Loops
+                    and then Frames /= null and then Want'Length <= Frames'Length
+                    and then Count > 0 and then Want'Length mod Count = 0
+                    and then Frames (0 .. Want'Length - 1) = Want.all;
+               end;
+            end if;
+            Total := Total + 1;
+            if Good then
+               Passed := Passed + 1;
+            end if;
+            Expect (Good, "apng: " & Name & " gave " & Image (Result) & "," & Count'Image & " frames"
+                    & (if Refused then ", wanted a refusal" else ""));
+            Free (Frames);
+         end;
+      end loop;
+      Close (List);
+
+      --  Every still PngSuite image plays as one frame, the one Decode draws.
+      Open (List, In_File, "tests/data/pngsuite/expected.txt");
+      while not End_Of_File (List) loop
+         declare
+            use Ada.Strings.Fixed;
+            Line : constant String := Get_Line (List);
+            Name : constant String := Line (Line'First .. Index (Line, " ") - 1);
+            Data : constant Bytes_Access := Read ("tests/data/pngsuite/" & Name & ".png");
+            H    : PNG.Header;
+            R1, R2 : Status;
+            Frames : Bytes_Access;
+            Count, Loops : Natural;
+            Info : Unbounded_String;
+         begin
+            PNG.Read_Header (Data.all, H, R1);
+            if R1 = Ok then
+               declare
+                  Scratch : Bytes_Access := new Byte_Array (0 .. PNG.Scratch_Size (H) - 1);
+                  Image   : Bytes_Access := new Byte_Array (0 .. PNG.Image_Size (H) - 1);
+               begin
+                  PNG.Decode (Data.all, Scratch.all, Image.all, H, R1);
+                  if R1 = Ok then
+                     Tried := Tried + 1;
+                     Play_PNG (Data.all, Frames, Count, Info, Loops, R2);
+                     if R2 = Ok and then Count = 1 and then Frames (0 .. Image'Length - 1) = Image.all then
+                        Same := Same + 1;
+                     else
+                        Expect (False, "apng: " & Name & " does not play as the one frame Decode draws");
+                     end if;
+                     Free (Frames);
+                  end if;
+                  Free (Scratch);
+                  Free (Image);
+               end;
+            end if;
+         end;
+      end loop;
+      Close (List);
+      Put_Line ("APNG files passed:" & Passed'Image & " of" & Total'Image & "; still PNGs as one frame:"
+                & Same'Image & " of" & Tried'Image);
+   end Test_APNG;
+
+   procedure Test_Hostile (Dir : String) is
       use type Checksums.Word;
-      Dir   : constant String := "tests/data/pngsuite/";
       List  : File_Type;
       Seed  : Checksums.Word := 2_463_534_242;
       Tried, Refused : Natural := 0;
@@ -255,10 +411,18 @@ procedure Test_Pictura is
                   PNG.Read_Header (D.all, H, Result);
                   if Result = Ok then
                      declare
-                        Scratch : constant Bytes_Access := new Byte_Array (0 .. PNG.Scratch_Size (H) - 1);
-                        Image   : constant Bytes_Access := new Byte_Array (0 .. PNG.Image_Size (H) - 1);
+                        Scratch : Bytes_Access := new Byte_Array (0 .. PNG.Scratch_Size (H) - 1);
+                        Image   : Bytes_Access := new Byte_Array (0 .. PNG.Image_Size (H) - 1);
+                        Frames  : Bytes_Access;
+                        Count, Loops : Natural;
+                        Info    : Ada.Strings.Unbounded.Unbounded_String;
+                        R       : Status;
                      begin
                         PNG.Decode (D.all, Scratch.all, Image.all, H, Result);
+                        Free (Scratch);
+                        Free (Image);
+                        Play_PNG (D.all, Frames, Count, Info, Loops, R);
+                        Free (Frames);
                      end;
                   end if;
                   Tried := Tried + 1;
@@ -274,7 +438,8 @@ procedure Test_Pictura is
          end;
       end loop;
       Close (List);
-      Put_Line ("hostile files read without an exception:" & Tried'Image & " (" & Refused'Image
+      Put_Line ("hostile " & Dir & " files read and played without an exception:" & Tried'Image & " ("
+                & Refused'Image
                 & " refused, the rest decoded)");
    end Test_Hostile;
 
@@ -770,8 +935,7 @@ procedure Test_Pictura is
       end if;
    end Decode_WebP;
 
-   procedure Test_WebP is
-      Dir   : constant String := "tests/data/webp/";
+   procedure Test_WebP (Dir : String) is
       List  : File_Type;
       Count, Passed : Natural := 0;
    begin
@@ -803,8 +967,169 @@ procedure Test_Pictura is
          end;
       end loop;
       Close (List);
-      Put_Line ("WebP files passed:" & Passed'Image & " of" & Count'Image);
+      Put_Line ("WebP files in " & Dir & " passed:" & Passed'Image & " of" & Count'Image);
    end Test_WebP;
+
+   --  Every frame of a WebP file, as Play_GIF.
+   procedure Play_WebP
+     (Data    : Byte_Array;
+      Frames  : out Bytes_Access;
+      Count   : out Natural;
+      Info    : out Ada.Strings.Unbounded.Unbounded_String;
+      Loops   : out Natural;
+      Result  : out Status)
+   is
+      use Ada.Strings.Unbounded;
+      function Img (N : Natural) return String is (Ada.Strings.Fixed.Trim (N'Image, Ada.Strings.Left));
+      H      : WebP.Header;
+      A      : WebP.Animation;
+      Canvas, Scratch : Bytes_Access;
+      Pixels : Pixels_Access;
+      F      : WebP.Frame;
+      Done   : Boolean;
+      Max    : Natural := 64;
+   begin
+      Frames := null;
+      Count := 0;
+      Info := Null_Unbounded_String;
+      Loops := 0;
+      WebP.Read_Header (Data, H, Result);
+      if Result /= Ok then
+         return;
+      end if;
+      declare
+         Size : constant Natural := WebP.Image_Size (H);
+      begin
+         if Size > 2**22 then
+            Max := 1;
+         end if;
+         Canvas := new Byte_Array (0 .. Size - 1);
+         Scratch := new Byte_Array (0 .. Size - 1);
+         Pixels := new WebP.Pixel_Array (0 .. WebP.Pixels_Size (H) - 1);
+         Frames := new Byte_Array (0 .. Max * Size - 1);
+         WebP.Start (H, A, Canvas.all, Result);
+         while Result = Ok loop
+            WebP.Next_Frame (Data, H, A, Canvas.all, Scratch.all, Pixels.all, WebP_Codes.all, F, Done, Result);
+            exit when Done or else Result /= Ok;
+            if Count < Max then
+               Frames (Count * Size .. (Count + 1) * Size - 1) := Canvas.all;
+            end if;
+            Count := Count + 1;
+            Append (Info, Img (F.Left) & " " & Img (F.Top) & " " & Img (F.Width) & " " & Img (F.Height) & " "
+                    & Img (F.Duration) & " " & (if F.Blend then "1" else "0") & " "
+                    & (if WebP."=" (F.Disposal, WebP.Background) then "1" else "0") & ASCII.LF);
+         end loop;
+         Loops := A.Loops;
+      end;
+      Free (Canvas);
+      Free (Scratch);
+      Free (Pixels);
+   end Play_WebP;
+
+   procedure Test_WebP_Animation is
+      use Ada.Strings.Unbounded;
+      Dir   : constant String := "tests/data/webp_animation/";
+      List  : File_Type;
+      Total, Passed : Natural := 0;
+
+      --  Every still file plays as one frame, the one Decode draws.
+      procedure Check_Still (D : String) is
+         Same, Tried : Natural := 0;
+      begin
+         Open (List, In_File, D & "expected.txt");
+         while not End_Of_File (List) loop
+            declare
+               use Ada.Strings.Fixed;
+               Line : constant String := Get_Line (List);
+               Name : constant String := Line (Line'First .. Index (Line, " ") - 1);
+               Data : constant Bytes_Access := Read (D & Name & ".webp");
+               R1, R2 : Status;
+               Pixels, Frames : Bytes_Access;
+               Count, Loops : Natural;
+               Info : Unbounded_String;
+            begin
+               Decode_WebP (Data.all, R1, Pixels);
+               if R1 = Ok and then Name /= "animated" then
+                  Tried := Tried + 1;
+                  Play_WebP (Data.all, Frames, Count, Info, Loops, R2);
+                  if R2 = Ok and then Count = 1 and then Frames (0 .. Pixels'Length - 1) = Pixels.all then
+                     Same := Same + 1;
+                  else
+                     Expect (False, "webp animation: " & Name & " does not play as the one frame Decode draws");
+                  end if;
+                  Free (Frames);
+               end if;
+               Free (Pixels);
+            end;
+         end loop;
+         Close (List);
+         Total := Total + Tried;
+         Passed := Passed + Same;
+      end Check_Still;
+
+   begin
+      Open (List, In_File, Dir & "expected.txt");
+      while not End_Of_File (List) loop
+         declare
+            use Ada.Strings.Fixed;
+            Line    : constant String := Get_Line (List);
+            S1      : constant Natural := Index (Line, " ");
+            Name    : constant String := Line (Line'First .. S1 - 1);
+            Refused : constant Boolean := Line (S1 + 1 .. Line'Last) = "refused";
+            Data    : constant Bytes_Access := Read (Dir & Name & ".webp");
+            Frames  : Bytes_Access;
+            Count, Loops : Natural;
+            Info    : Unbounded_String;
+            Result  : Status;
+            Good    : Boolean;
+         begin
+            Play_WebP (Data.all, Frames, Count, Info, Loops, Result);
+            if Refused then
+               Good := Result /= Ok;
+            else
+               declare
+                  Want   : constant Bytes_Access := Read (Dir & Name & ".frames");
+                  Info_F : File_Type;
+                  Wanted : Unbounded_String;
+                  Want_Loops : Natural;
+                  First  : Bytes_Access;
+                  R      : Status;
+               begin
+                  Open (Info_F, In_File, Dir & Name & ".info");
+                  declare
+                     L1 : constant String := Get_Line (Info_F);
+                  begin
+                     Want_Loops := Natural'Value (L1 (L1'First + 6 .. L1'Last));
+                  end;
+                  while not End_Of_File (Info_F) loop
+                     Append (Wanted, Get_Line (Info_F) & ASCII.LF);
+                  end loop;
+                  Close (Info_F);
+                  Good := Result = Ok and then Info = Wanted and then Loops = Want_Loops
+                    and then Frames /= null and then Want'Length <= Frames'Length
+                    and then Count > 0 and then Want'Length mod Count = 0
+                    and then Frames (0 .. Want'Length - 1) = Want.all;
+                  --  Decode draws the first frame.
+                  Decode_WebP (Data.all, R, First);
+                  Good := Good and then R = Ok and then First.all = Frames (0 .. First'Length - 1);
+                  Free (First);
+               end;
+            end if;
+            Total := Total + 1;
+            if Good then
+               Passed := Passed + 1;
+            end if;
+            Expect (Good, "webp animation: " & Name & " gave " & Image (Result) & "," & Count'Image & " frames"
+                    & (if Refused then ", wanted a refusal" else ""));
+            Free (Frames);
+         end;
+      end loop;
+      Close (List);
+
+      Check_Still ("tests/data/webp/");
+      Check_Still ("tests/data/webp_lossy/");
+      Put_Line ("WebP animations passed:" & Passed'Image & " of" & Total'Image & " (still files as one frame too)");
+   end Test_WebP_Animation;
 
    procedure Test_Hostile_GIF (Dir : String) is
       use type Checksums.Word;
@@ -878,9 +1203,8 @@ procedure Test_Pictura is
                 & " refused, the rest decoded)");
    end Test_Hostile_GIF;
 
-   procedure Test_Hostile_WebP is
+   procedure Test_Hostile_WebP (Dir : String) is
       use type Checksums.Word;
-      Dir   : constant String := "tests/data/webp/";
       List  : File_Type;
       Seed  : Checksums.Word := 2_463_534_242;
       Tried, Refused : Natural := 0;
@@ -925,6 +1249,15 @@ procedure Test_Pictura is
                   end if;
                   Decode_WebP (D.all, Result, Pixels);
                   Free (Pixels);
+                  declare
+                     Frames : Bytes_Access;
+                     Count, Loops : Natural;
+                     Info   : Ada.Strings.Unbounded.Unbounded_String;
+                     R      : Status;
+                  begin
+                     Play_WebP (D.all, Frames, Count, Info, Loops, R);
+                     Free (Frames);
+                  end;
                   Tried := Tried + 1;
                   if Result /= Ok then
                      Refused := Refused + 1;
@@ -938,7 +1271,7 @@ procedure Test_Pictura is
          end;
       end loop;
       Close (List);
-      Put_Line ("hostile WebP files read without an exception:" & Tried'Image & " (" & Refused'Image
+      Put_Line ("hostile " & Dir & " files read without an exception:" & Tried'Image & " (" & Refused'Image
                 & " refused, the rest decoded)");
    end Test_Hostile_WebP;
 
@@ -1013,13 +1346,19 @@ begin
    Test_TIFF;
    Test_GIF;
    Test_GIF_Animation;
-   Test_WebP;
-   Test_Hostile;
+   Test_WebP ("tests/data/webp/");
+   Test_WebP ("tests/data/webp_lossy/");
+   Test_WebP_Animation;
+   Test_APNG;
+   Test_Hostile ("tests/data/pngsuite/");
+   Test_Hostile ("tests/data/apng/");
    Test_Hostile_JPEG;
    Test_Hostile_TIFF;
    Test_Hostile_GIF ("tests/data/gif/");
    Test_Hostile_GIF ("tests/data/gif_animation/");
-   Test_Hostile_WebP;
+   Test_Hostile_WebP ("tests/data/webp/");
+   Test_Hostile_WebP ("tests/data/webp_lossy/");
+   Test_Hostile_WebP ("tests/data/webp_animation/");
    New_Line;
    if Failures = 0 then
       Put_Line ("all passed");

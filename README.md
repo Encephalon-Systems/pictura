@@ -21,11 +21,11 @@ the most attacked code there is. Pictura is built for that:
 
 | Package | Reads | Output |
 |---|---|---|
-| `Pictura.PNG` | Every PNG of the standard: greyscale, RGB, palette, with alpha, 1 to 16 bits, interlaced (Adam7); CRCs checked; `tRNS` transparency | RGBA, 8 bits |
+| `Pictura.PNG` | Every PNG of the standard: greyscale, RGB, palette, with alpha, 1 to 16 bits, interlaced (Adam7); CRCs checked; `tRNS` transparency. Animated PNG (APNG) frame by frame: each disposal (none, background, previous) and blending (source, over), the default image in the animation or apart from it, sequence numbers checked | RGBA, 8 bits |
 | `Pictura.JPEG` | Baseline and progressive JPEG, 1 or 3 components, any sampling, restart markers, JFIF and Adobe colour | RGBA, 8 bits, identical to libjpeg-turbo's default decoder |
 | `Pictura.TIFF` | TIFF 6.0 and BigTIFF, either byte order, strips and tiles, contiguous or separate planes; uncompressed, LZW, Deflate and PackBits, with the horizontal predictor; grey (either polarity) 1 to 16 bits, palettes, RGB 8 and 16 bits, alpha associated or not; several pages | RGBA, 8 or 16 bits, of any region |
 | `Pictura.GIF` | GIF87a and GIF89a: the first image, on the logical screen (grown to hold it), as a browser draws a GIF before it animates; or every frame of the animation in turn, with its delay, its disposal (keep, clear, restore) and the loop count; global and local colour tables, interlacing, the transparent colour | RGBA, 8 bits |
-| `Pictura.WebP` | Lossless WebP (VP8L): every transform (predictor, colour, subtract green, colour indexing with bundled pixels), the colour cache, groups of prefix codes; in the simple container or the extended one (VP8X), its metadata chunks skipped | RGBA, 8 bits, identical to libwebp's |
+| `Pictura.WebP` | Lossless WebP (VP8L): every transform (predictor, colour, subtract green, colour indexing with bundled pixels), the colour cache, groups of prefix codes. Lossy WebP (VP8, its key frame): segments, token partitions, every intra mode, the simple and normal loop filters, and its alpha plane (ALPH, raw or lossless, with each of its filters). In the simple container or the extended one (VP8X), its metadata chunks skipped. Animated WebP frame by frame, lossless and lossy frames mixed, blended or not, disposed of or not | RGBA, 8 bits, identical to libwebp's (for lossy, its upsampling of U and V and its conversion to RGB; for an animation, its animation decoder's frames) |
 | `Pictura.Inflate` | DEFLATE in a zlib wrapper, or in PNG's IDAT chunks | bytes |
 | `Pictura.LZW` | TIFF's LZW, and PackBits | bytes |
 | `Pictura.Checksums` | CRC-32 and Adler-32 | |
@@ -36,8 +36,17 @@ region at a time, in memory bounded by the region and one strip or tile.
 The Orientation tag is reported, not applied.
 
 Not read yet: CCITT fax (Group 3 and 4) and JPEG inside TIFF, CMYK, YCbCr
-and Lab TIFF, floating-point samples; arithmetic-coded and 12-bit JPEG;
-APNG; lossy and animated WebP. Each is refused with `Unsupported`.
+and Lab TIFF, floating-point samples; arithmetic-coded and 12-bit JPEG. Each
+is refused with `Unsupported`.
+
+Animations are drawn alike: `Start`, then `Next_Frame` until `Done`, each
+call leaving the frame on a canvas of the image's size, which starts
+transparent. A still file plays as one frame. Blending "over" is the integer
+arithmetic of libwebp and Chromium, neither premultiplied; for an APNG, over
+a transparent pixel the frame's own pixel is kept (the exact result), where
+libwebp, for its own format, blends there too, and Pictura does as libwebp
+does. `Decode` draws a WebP animation's first frame, and an APNG's default
+image, as a viewer that does not animate them shows them.
 
 ## Use
 
@@ -60,7 +69,16 @@ end loop;
 
 Pictura.WebP.Read_Header (Data, H, Result);
 --  allocate Image (Image_Size (H)) bytes, Pixels (Pixels_Size (H)) and Codes (Codes_Size) entries
+--  (lossless or lossy alike: H.Lossy says which it is)
 Pictura.WebP.Decode (Data, H, Image, Pixels, Codes, Result);
+
+Pictura.WebP.Start (H, A, Canvas, Result);                  --  Canvas and Scratch: Image_Size (H) bytes each
+Pictura.WebP.Next_Frame (Data, H, A, Canvas, Scratch, Pixels, Codes, F, Done, Result);
+--  F.Duration milliseconds; A.Loops times, 0 for ever
+
+Pictura.PNG.Start (Data, H, A, Canvas, Result);            --  Canvas, Saved, Own: Image_Size (H) bytes each
+Pictura.PNG.Next_Frame (Data, H, A, Canvas, Saved, Own, Scratch, F, Done, Result);
+--  F.Delay_Num / F.Delay_Den seconds
 ```
 
 `examples/view_png.adb` is a viewer built on Tabula that uses all three
@@ -80,7 +98,16 @@ The tests (in `tests/data`, each set made by a script in `tools/`):
 - **zlib:** 187 streams, every block type and edge case, against Python's
   zlib.
 - **PNG:** all of PngSuite (176 images, 14 of which must be refused),
-  against pypng.
+  against pypng; each also played as an animation of one frame.
+- **APNG:** 90 animations written chunk by chunk (every colour type and
+  depth, palettes and keys, interlacing, every filter, the default image in
+  the animation or apart from it, data split over chunks, each disposal and
+  blending), each frame's pixels from pypng and the frames put together by
+  the specification, with Pillow and FFmpeg agreeing where they can (they
+  differ from the specification in places, listed in
+  `tools/make_apng_cases.py`); and 9 that must be refused (a sequence
+  number out of order, a frame outside the canvas, damaged or short frame
+  data, a frame with no data).
 - **JPEG:** 65 files from cjpeg (baseline, progressive, every sampling,
   restart intervals, greyscale, optimised and arithmetic tables), compared
   with djpeg's output by CRC.
@@ -98,11 +125,27 @@ The tests (in `tests/data`, each set made by a script in `tools/`):
   agreeing (but where it keeps a frame's disposal method for the next
   frame that gives none); and each still GIF's first frame as `Decode`
   draws it.
-- **WebP:** 99 lossless files written by libwebp 1.6.0 through Pillow
+- **WebP:** 91 lossless files written by libwebp 1.6.0 through Pillow
   (sizes from 1 by 1, every method 0 to 6 and quality, 2 to 256 colours,
   alpha exact or not, grey, the extended container with ICC and EXIF),
-  against libwebp's own decoding; and 9 that must be refused (lossy, an
-  animation, a damaged container or header).
+  against libwebp's own decoding, an animation's first frame among them; and
+  7 that must be refused (a damaged container or header).
+- **Lossy WebP:** 101 files encoded by libwebp 1.6.0 with every option
+  VP8 has (sizes from 1 by 1, every quality and method, the loop filter
+  off, simple and normal at each strength and sharpness and at levels 15
+  and 40 where its edge test changes, one to four segments, one to eight
+  token partitions, alpha raw and compressed under each of its filters),
+  against libwebp's own decoding through Pillow; and 12 that must be
+  refused (a damaged frame header, a frame that is not a key frame,
+  partitions past the chunk, damaged alpha). Made by
+  `tools/make_webp_lossy_cases.py`.
+- **WebP animation:** 80 animations put together chunk by chunk from
+  lossless and lossy frames (anywhere on the canvas, blended or not,
+  disposed of or not, libwebp's key frames, chunks to pass over, an ANMF
+  whose size disagrees with its bitstream's) and 6 written by libwebp's own
+  animation encoder, every frame against libwebp's animation decoder
+  through Pillow; and 6 that must be refused. Every still WebP also plays
+  as one frame.
 - **Hostile files:** every case above damaged at random, thousands of
   times: never an exception.
 
@@ -116,15 +159,19 @@ stated contract:
 
 <table>
 <tr><th>Unit</th><th>Checks</th><th>Open</th></tr>
-<tr><td>PNG (with zlib and checksums)</td><td>685</td><td>0</td></tr>
+<tr><td>PNG and APNG (with zlib and checksums)</td><td>970</td><td>0</td></tr>
 <tr><td>LZW and PackBits</td><td>105</td><td>0</td></tr>
-<tr><td>TIFF (through <code>prove/</code>'s instance)</td><td>580</td><td>0</td></tr>
+<tr><td>TIFF (through <code>prove/</code>'s instance)</td><td>476</td><td>0</td></tr>
 <tr><td>JPEG</td><td>931</td><td>0</td></tr>
 <tr><td>GIF (with its animation)</td><td>402</td><td>0</td></tr>
-<tr><td>WebP (lossless)</td><td>685</td><td>0</td></tr>
+<tr><td>WebP (lossless, and the animation)</td><td>1,101</td><td>0</td></tr>
+<tr><td>WebP (lossy, VP8)</td><td>916</td><td>0</td></tr>
+<tr><td>Blending (an animation's frames drawn "over")</td><td>33</td><td>0</td></tr>
 </table>
 
-Every decoder is proved: 3,388 checks, none open.
+Every decoder is proved: 4,934 checks, none open. A unit's checks are
+the prover's and flow analysis's, each counted once
+(<code>obj/gnatprove/*.spark</code>).
 
 Where a bound follows from the image's own sizes but would be costly to
 prove, the code checks it anyway and refuses or skips what fails (most

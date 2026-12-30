@@ -12,6 +12,7 @@ package body Pictura.Inflate with SPARK_Mode is
       Pos      : Natural := 0;        --  the next byte of Data
       Seg_Last : Integer := -1;       --  the last byte of the current span
       Chunked  : Boolean := False;
+      Frames   : Boolean := False;    --  the chunks are fdAT, not IDAT
       Bits     : Unsigned_32 := 0;    --  bits read but not used, low first
       Count    : Natural := 0;        --  how many
       Failed   : Boolean := False;
@@ -45,21 +46,23 @@ package body Pictura.Inflate with SPARK_Mode is
             return;
          end if;
          --  The span ended: Pos is the chunk's CRC; then the next chunk's
-         --  length and type. Only another IDAT carries on.
+         --  length and type. Only another IDAT (or fdAT) carries on.
          declare
             P : constant Natural := R.Pos;
             L : constant Unsigned_32 :=
               Big_Endian (Data (P + 4), Data (P + 5), Data (P + 6), Data (P + 7));
          begin
-            if Data (P + 8) /= 73 or else Data (P + 9) /= 68 or else Data (P + 10) /= 65
-              or else Data (P + 11) /= 84                  --  "IDAT"
+            if (if R.Frames
+                then Data (P + 8) /= 102 or else Data (P + 9) /= 100 or else L < 4   --  "fdAT"
+                else Data (P + 8) /= 73 or else Data (P + 9) /= 68)                  --  "IDAT"
+              or else Data (P + 10) /= 65 or else Data (P + 11) /= 84
               or else L > Unsigned_32 (Data'Last - (P + 11))
             then
                R.Failed := True;
                return;
             end if;
             R.Seg_Last := P + 11 + Natural (L);
-            R.Pos := P + 12;
+            R.Pos := P + (if R.Frames then 16 else 12);   --  past an fdAT's sequence number
          end;
       end loop;
    end Next_Byte;
@@ -492,7 +495,8 @@ package body Pictura.Inflate with SPARK_Mode is
       Produced : out Natural;
       Result   : out Status)
    is
-      R : Reader := (Pos => First, Seg_Last => Last, Chunked => Frame = IDAT_Chunks, others => <>);
+      R : Reader := (Pos => First, Seg_Last => Last, Chunked => Frame /= Plain, Frames => Frame = fdAT_Chunks,
+                     others => <>);
       Next : Natural := Output'First;
       CMF, FLG, Final, Kind, V : Natural;
       Lit, Dist : Huffman;

@@ -88,8 +88,7 @@ wide ok
 tall ok
 icc ok
 exif ok
-lossy refused
-animated refused
+animated ok
 not_riff refused
 not_webp refused
 cut_header refused
