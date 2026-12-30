@@ -1,16 +1,21 @@
---  GIF (GIF87a and GIF89a, the CompuServe specification of 1990): the first
---  image, decoded to 8-bit RGBA on the logical screen, as a browser draws a
---  GIF before its animation starts. Global and local colour tables,
---  interlacing, and the transparent colour of a Graphic Control Extension.
+--  GIF (GIF87a and GIF89a, the CompuServe specification of 1990), decoded
+--  to 8-bit RGBA on the logical screen: the first image, as a browser draws
+--  a GIF before its animation starts (Decode), or every frame of its
+--  animation in turn (Start, then Next_Frame). Global and local colour
+--  tables, interlacing, the transparent colour, the frame's delay and
+--  disposal from a Graphic Control Extension, and the loop count from a
+--  NETSCAPE2.0 extension.
 --
---  What is not the image is transparent: the screen outside the first
---  image's rectangle, and its pixels of the transparent colour, are
---  (0, 0, 0, 0). A pixel whose index is past the end of its colour table is
---  black, as browsers draw it. Later images (animation) are not read yet.
+--  What is not drawn is transparent: the screen outside the first image's
+--  rectangle, and its pixels of the transparent colour, are (0, 0, 0, 0). A
+--  pixel whose index is past the end of its colour table is black, as
+--  browsers draw it.
 --
 --  Use: Read_Header, then give Decode an Image of Image_Size bytes: four
 --  (red, green, blue, alpha) for each pixel, rows from the top, each from
---  the left. No other buffer is needed.
+--  the left. No other buffer is needed. For the animation, Start and
+--  Next_Frame also take a Saved buffer of the same size (a frame whose
+--  disposal is Restore is undone from it).
 package Pictura.GIF with SPARK_Mode is
 
    --  Pictura's limits: the larger side, and the pixels in all, of the
@@ -59,5 +64,73 @@ package Pictura.GIF with SPARK_Mode is
       Result : out Status)
    with Pre  => Data'Last <= Max_Input and then Image'Last < Natural'Last,
         Post => (if Result = Ok then Valid (H));
+
+   --  ---------------------------------------------------------- animation
+
+   --  What is done with a frame's rectangle before the next frame is drawn
+   --  (the Graphic Control Extension's disposal method; 4 to 7, undefined,
+   --  are read as None).
+   type Disposal_Method is
+     (None,       --  not given: left as it is
+      Keep,       --  left as it is
+      Clear,      --  made transparent (as browsers do; the background colour is not used)
+      Restore);   --  put back as it was before the frame was drawn
+
+   type Frame is record
+      Left, Top     : Natural := 0;   --  its rectangle on the screen, which may reach past it
+      Width, Height : Natural := 0;
+      Delay_Time    : Natural := 0;   --  hundredths of a second it is shown for
+      Disposal      : Disposal_Method := None;
+      Transparent   : Boolean := False;
+      Interlaced    : Boolean := False;
+   end record;
+
+   --  Where an animation has got to. Read Loops once the first frame is
+   --  drawn: the times it is played, 0 for ever (a NETSCAPE2.0 extension
+   --  before the first frame), or 1 when the file does not say.
+   type Animation is record
+      Width, Height : Natural := 0;   --  the screen, as Read_Header gives it
+      Palette       : Natural := 0;   --  the global colour table, if any
+      Colours       : Natural := 0;
+      Next          : Natural := 0;   --  the index in Data of the next block
+      Frames        : Natural := 0;   --  the frames drawn so far
+      Loops         : Natural := 1;
+      Last          : Frame;          --  the frame drawn last, whose disposal comes next
+      Ended         : Boolean := False;
+   end record;
+
+   function Started (A : Animation; H : Header) return Boolean is
+     (A.Width = H.Width and then A.Height = H.Height and then A.Colours <= 256);
+
+   --  Ready to draw the first frame: the canvas made transparent. Result
+   --  is Too_Small when Canvas or Saved is smaller than Image_Size (H).
+   procedure Start
+     (Data   : Byte_Array;
+      H      : Header;
+      A      : out Animation;
+      Canvas : in out Byte_Array;
+      Saved  : in out Byte_Array;
+      Result : out Status)
+   with Pre  => Data'Last <= Max_Input and then Valid (H)
+                and then Canvas'Last < Natural'Last and then Saved'Last < Natural'Last,
+        Post => (if Result = Ok then Started (A, H));
+
+   --  The next frame, drawn over the last after the last's disposal. Done is
+   --  True, and nothing is drawn, after the last frame (the trailer, or the
+   --  end of the data where a block would begin, which many files leave
+   --  out). A frame whose data ends early gives Truncated, with the pixels
+   --  decoded until then drawn; a later call is then Done.
+   procedure Next_Frame
+     (Data   : Byte_Array;
+      H      : Header;
+      A      : in out Animation;
+      Canvas : in out Byte_Array;
+      Saved  : in out Byte_Array;
+      F      : out Frame;
+      Done   : out Boolean;
+      Result : out Status)
+   with Pre  => Data'Last <= Max_Input and then Valid (H) and then Started (A, H)
+                and then Canvas'Last < Natural'Last and then Saved'Last < Natural'Last,
+        Post => Started (A, H);
 
 end Pictura.GIF;

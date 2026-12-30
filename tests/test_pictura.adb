@@ -16,6 +16,11 @@
 --  Pillow, ImageMagick and by hand) gives the first image's pixels Pillow
 --  reads, by Pictura's rules, or is refused as it must be.
 --
+--  GIF animation: every file of tests/data/gif_animation
+--  (tools/make_gif_animation_cases.py) gives every frame ImageMagick's
+--  -coalesce draws, with its delay, disposal and the loop count; and every
+--  file of tests/data/gif gives as its first frame what Decode gives.
+--
 --  Hostile files: each PngSuite image damaged at random, its CRCs then made
 --  right again so the damage reaches inflate, the filters and the pixels.
 --  Any exception is a failure (and with PICTURA_CONTRACTS=on, any broken
@@ -36,6 +41,7 @@ with Pictura.PNG;
 with Pictura.JPEG;
 with Pictura.TIFF;
 with Pictura.GIF;
+with Pictura.WebP;
 
 procedure Test_Pictura is
 
@@ -605,9 +611,203 @@ procedure Test_Pictura is
       Put_Line ("GIF files passed:" & Passed'Image & " of" & Count'Image);
    end Test_GIF;
 
-   procedure Test_Hostile_GIF is
+   --  Every frame of an animation, one after another in Frames, with
+   --  each frame's delay and disposal. Stops at the first status not Ok.
+   procedure Play_GIF
+     (Data    : Byte_Array;
+      Frames  : out Bytes_Access;
+      Count   : out Natural;
+      Info    : out Ada.Strings.Unbounded.Unbounded_String;
+      Loops   : out Natural;
+      Result  : out Status)
+   is
+      use Ada.Strings.Unbounded;
+      H      : GIF.Header;
+      A      : GIF.Animation;
+      Canvas, Saved : Bytes_Access;
+      F      : GIF.Frame;
+      Done   : Boolean;
+      Max    : Natural := 64;   --  the frames kept (all are played)
+   begin
+      Frames := null;
+      Count := 0;
+      Info := Null_Unbounded_String;
+      Loops := 1;
+      GIF.Read_Header (Data, H, Result);
+      if Result /= Ok then
+         return;
+      end if;
+      declare
+         Size : constant Natural := GIF.Image_Size (H);
+      begin
+         if Size > 2**22 then
+            Max := 1;   --  a large screen (a damaged header, mostly): only the first frame kept
+         end if;
+         Canvas := new Byte_Array (0 .. Size - 1);
+         Saved := new Byte_Array (0 .. Size - 1);
+         Frames := new Byte_Array (0 .. Max * Size - 1);
+         GIF.Start (Data, H, A, Canvas.all, Saved.all, Result);
+         while Result = Ok loop
+            GIF.Next_Frame (Data, H, A, Canvas.all, Saved.all, F, Done, Result);
+            exit when Done;
+            if Count < Max then
+               Frames (Count * Size .. (Count + 1) * Size - 1) := Canvas.all;
+            end if;
+            Count := Count + 1;
+            Append (Info, Ada.Strings.Fixed.Trim (F.Delay_Time'Image, Ada.Strings.Left) & " "
+                    & Ada.Strings.Fixed.Trim (GIF.Disposal_Method'Pos (F.Disposal)'Image, Ada.Strings.Left)
+                    & ASCII.LF);
+            exit when Count > 100_000;   --  a file is finite, but a damaged one need not end soon
+         end loop;
+         Loops := A.Loops;
+      end;
+      Free (Canvas);
+      Free (Saved);
+   end Play_GIF;
+
+   procedure Test_GIF_Animation is
+      use Ada.Strings.Unbounded;
+      Dir   : constant String := "tests/data/gif_animation/";
+      List  : File_Type;
+      Total, Passed : Natural := 0;
+   begin
+      Open (List, In_File, Dir & "expected.txt");
+      while not End_Of_File (List) loop
+         declare
+            Name   : constant String := Get_Line (List);
+            Data   : constant Bytes_Access := Read (Dir & Name & ".gif");
+            Want   : constant Bytes_Access := Read (Dir & Name & ".frames");
+            Info_F : File_Type;
+            Wanted : Unbounded_String;
+            Want_Loops : Natural := 0;
+            Frames : Bytes_Access;
+            Count  : Natural;
+            Info   : Unbounded_String;
+            Loops  : Natural;
+            Result : Status;
+            Good   : Boolean;
+         begin
+            Open (Info_F, In_File, Dir & Name & ".info");
+            declare
+               First : constant String := Get_Line (Info_F);
+            begin
+               Want_Loops := Natural'Value (First (First'First + 6 .. First'Last));
+            end;
+            while not End_Of_File (Info_F) loop
+               Append (Wanted, Get_Line (Info_F) & ASCII.LF);
+            end loop;
+            Close (Info_F);
+            Play_GIF (Data.all, Frames, Count, Info, Loops, Result);
+            Good := Result = Ok and then Info = Wanted and then Loops = Want_Loops
+              and then Count * (if Count = 0 then 1 else Want'Length / Count) = Want'Length
+              and then Frames /= null and then Want'Length <= Frames'Length
+              and then Frames (0 .. Want'Length - 1) = Want.all;
+            Total := Total + 1;
+            if Good then
+               Passed := Passed + 1;
+            end if;
+            Expect (Good, "gif animation: " & Name & " gave " & Image (Result) & "," & Count'Image & " frames, loops"
+                    & Loops'Image & (if Info /= Wanted then ", other delays or disposals" else ""));
+            Free (Frames);
+         end;
+      end loop;
+      Close (List);
+
+      --  Every still file: its first frame is what Decode draws.
+      declare
+         Still : constant String := "tests/data/gif/";
+         Same  : Natural := 0;
+         Tried : Natural := 0;
+      begin
+         Open (List, In_File, Still & "expected.txt");
+         while not End_Of_File (List) loop
+            declare
+               use Ada.Strings.Fixed;
+               Line : constant String := Get_Line (List);
+               Name : constant String := Line (Line'First .. Index (Line, " ") - 1);
+               Data : constant Bytes_Access := Read (Still & Name & ".gif");
+               H    : GIF.Header;
+               R1, R2 : Status;
+               Pixels, Frames : Bytes_Access;
+               Count, Loops : Natural;
+               Info : Unbounded_String;
+            begin
+               Decode_GIF (Data.all, H, R1, Pixels);
+               if R1 = Ok then
+                  Tried := Tried + 1;
+                  Play_GIF (Data.all, Frames, Count, Info, Loops, R2);
+                  if Count >= 1 and then Frames (0 .. Pixels'Length - 1) = Pixels.all then
+                     Same := Same + 1;
+                  else
+                     Expect (False, "gif animation: " & Name & "'s first frame is not what Decode draws");
+                  end if;
+                  Free (Frames);
+               end if;
+            end;
+         end loop;
+         Close (List);
+         Put_Line ("GIF animations passed:" & Passed'Image & " of" & Total'Image & "; first frames as Decode:"
+                   & Same'Image & " of" & Tried'Image);
+      end;
+   end Test_GIF_Animation;
+
+   type Pixels_Access is access WebP.Pixel_Array;
+   type Codes_Access is access WebP.Code_Array;
+   procedure Free is new Ada.Unchecked_Deallocation (WebP.Pixel_Array, Pixels_Access);
+   WebP_Codes : constant Codes_Access := new WebP.Code_Array (0 .. WebP.Codes_Size - 1);
+
+   procedure Decode_WebP (Data : Byte_Array; Result : out Status; Image : out Bytes_Access) is
+      H      : WebP.Header;
+      Pixels : Pixels_Access;
+   begin
+      Image := null;
+      WebP.Read_Header (Data, H, Result);
+      if Result = Ok then
+         Image := new Byte_Array (0 .. WebP.Image_Size (H) - 1);
+         Pixels := new WebP.Pixel_Array (0 .. WebP.Pixels_Size (H) - 1);
+         WebP.Decode (Data, H, Image.all, Pixels.all, WebP_Codes.all, Result);
+         Free (Pixels);
+      end if;
+   end Decode_WebP;
+
+   procedure Test_WebP is
+      Dir   : constant String := "tests/data/webp/";
+      List  : File_Type;
+      Count, Passed : Natural := 0;
+   begin
+      Open (List, In_File, Dir & "expected.txt");
+      while not End_Of_File (List) loop
+         declare
+            use Ada.Strings.Fixed;
+            Line    : constant String := Get_Line (List);
+            S1      : constant Natural := Index (Line, " ");
+            Name    : constant String := Line (Line'First .. S1 - 1);
+            Refused : constant Boolean := Line (S1 + 1 .. Line'Last) = "refused";
+            Data    : constant Bytes_Access := Read (Dir & Name & ".webp");
+            Result  : Status;
+            Pixels  : Bytes_Access;
+            Good    : Boolean;
+         begin
+            Decode_WebP (Data.all, Result, Pixels);
+            if Refused then
+               Good := Result /= Ok;
+            else
+               Good := Result = Ok and then Pixels.all = Read (Dir & Name & ".rgba").all;
+            end if;
+            Count := Count + 1;
+            if Good then
+               Passed := Passed + 1;
+            end if;
+            Expect (Good, "webp: " & Name & " gave " & Image (Result) & (if Refused then ", wanted a refusal" else ""));
+            Free (Pixels);
+         end;
+      end loop;
+      Close (List);
+      Put_Line ("WebP files passed:" & Passed'Image & " of" & Count'Image);
+   end Test_WebP;
+
+   procedure Test_Hostile_GIF (Dir : String) is
       use type Checksums.Word;
-      Dir   : constant String := "tests/data/gif/";
       List  : File_Type;
       Seed  : Checksums.Word := 2_463_534_242;
       Tried, Refused : Natural := 0;
@@ -626,7 +826,8 @@ procedure Test_Pictura is
          declare
             use Ada.Strings.Fixed;
             Line : constant String := Get_Line (List);
-            Name : constant String := Line (Line'First .. Index (Line, " ") - 1);
+            Name : constant String :=
+              (if Index (Line, " ") = 0 then Line else Line (Line'First .. Index (Line, " ") - 1));
             Good : constant Bytes_Access := Read (Dir & Name & ".gif");
          begin
             for Variant in 1 .. 60 loop
@@ -651,6 +852,15 @@ procedure Test_Pictura is
                      end loop;
                   end if;
                   Decode_GIF (D.all, H, Result, Pixels);
+                  declare
+                     Frames : Bytes_Access;
+                     Count, Loops : Natural;
+                     Info   : Ada.Strings.Unbounded.Unbounded_String;
+                     Played : Status;
+                  begin
+                     Play_GIF (D.all, Frames, Count, Info, Loops, Played);
+                     Free (Frames);
+                  end;
                   Tried := Tried + 1;
                   if Result /= Ok then
                      Refused := Refused + 1;
@@ -664,9 +874,73 @@ procedure Test_Pictura is
          end;
       end loop;
       Close (List);
-      Put_Line ("hostile GIF files read without an exception:" & Tried'Image & " (" & Refused'Image
+      Put_Line ("hostile " & Dir & " files read and played without an exception:" & Tried'Image & " (" & Refused'Image
                 & " refused, the rest decoded)");
    end Test_Hostile_GIF;
+
+   procedure Test_Hostile_WebP is
+      use type Checksums.Word;
+      Dir   : constant String := "tests/data/webp/";
+      List  : File_Type;
+      Seed  : Checksums.Word := 2_463_534_242;
+      Tried, Refused : Natural := 0;
+
+      function Random (Below : Positive) return Natural is
+         use Interfaces;
+      begin
+         Seed := Seed xor Shift_Left (Seed, 13);
+         Seed := Seed xor Shift_Right (Seed, 17);
+         Seed := Seed xor Shift_Left (Seed, 5);
+         return Natural (Seed mod Checksums.Word (Below));
+      end Random;
+   begin
+      Open (List, In_File, Dir & "expected.txt");
+      while not End_Of_File (List) loop
+         declare
+            use Ada.Strings.Fixed;
+            Line : constant String := Get_Line (List);
+            Name : constant String :=
+              (if Index (Line, " ") = 0 then Line else Line (Line'First .. Index (Line, " ") - 1));
+            Good : constant Bytes_Access := Read (Dir & Name & ".webp");
+         begin
+            for Variant in 1 .. 60 loop
+               declare
+                  Cut : constant Natural := (if Variant mod 7 = 0 then Random (Good'Length) else Good'Length);
+                  D   : constant Bytes_Access := new Byte_Array'(Good (0 .. Cut - 1));
+                  Result : Status;
+                  Pixels : Bytes_Access;
+               begin
+                  if D'Length > 0 then
+                     for K in 1 .. 1 + Random (8) loop
+                        declare
+                           At_Byte : constant Natural := Random (D'Length);
+                        begin
+                           D (At_Byte) :=
+                             (case Random (3) is
+                                 when 0 => D (At_Byte) xor 2**Random (8),
+                                 when 1 => Byte (Random (256)),
+                                 when others => 16#FF#);
+                        end;
+                     end loop;
+                  end if;
+                  Decode_WebP (D.all, Result, Pixels);
+                  Free (Pixels);
+                  Tried := Tried + 1;
+                  if Result /= Ok then
+                     Refused := Refused + 1;
+                  end if;
+               exception
+                  when E : others =>
+                     Expect (False, "hostile webp: " & Name & " variant" & Variant'Image & " raised "
+                             & Ada.Exceptions.Exception_Information (E));
+               end;
+            end loop;
+         end;
+      end loop;
+      Close (List);
+      Put_Line ("hostile WebP files read without an exception:" & Tried'Image & " (" & Refused'Image
+                & " refused, the rest decoded)");
+   end Test_Hostile_WebP;
 
    procedure Test_Hostile_JPEG is
       use type Checksums.Word;
@@ -738,10 +1012,14 @@ begin
    Test_JPEG;
    Test_TIFF;
    Test_GIF;
+   Test_GIF_Animation;
+   Test_WebP;
    Test_Hostile;
    Test_Hostile_JPEG;
    Test_Hostile_TIFF;
-   Test_Hostile_GIF;
+   Test_Hostile_GIF ("tests/data/gif/");
+   Test_Hostile_GIF ("tests/data/gif_animation/");
+   Test_Hostile_WebP;
    New_Line;
    if Failures = 0 then
       Put_Line ("all passed");

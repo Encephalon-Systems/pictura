@@ -27,25 +27,47 @@ package body Pictura.GIF with SPARK_Mode is
    with Pre  => At_Index in Data'Range and then At_Index < Data'Last,
         Post => Word'Result < 2**16;
 
-   --  Where the first image is, and what draws it.
-   type Layout is record
-      H             : Header;
+   --  One image of the file: where it is on the screen, and what draws it.
+   type Image_Layout is record
+      Left, Top     : Natural := 0;
+      Width, Height : Natural := 0;
+      Interlaced    : Boolean := False;
+      Transparent   : Boolean := False;
+      Clear_Index   : Natural := 0;   --  the transparent colour, when Transparent
+      Disposal      : Disposal_Method := None;
+      Delay_Time    : Natural := 0;
       Palette       : Natural := 0;   --  the index in Data of the colour table used
       Colours       : Natural := 0;   --  its entries, 0 when there is none
-      Clear_Index   : Natural := 0;   --  the transparent colour, when H.Transparent
       Min_Code_Size : Natural := 2;
       Data_Start    : Natural := 0;   --  the first sub-block of the image's data
    end record;
 
-   function Fits (L : Layout; Data : Byte_Array) return Boolean is
-     (Valid (L.H) and then L.Min_Code_Size in 1 .. 8 and then L.Colours <= 256
-      and then (L.Colours = 0
-                or else (L.Palette >= Data'First
-                         and then L.Palette <= Data'Last
-                         and then Long_Long_Integer (L.Palette) + 3 * Long_Long_Integer (L.Colours) - 1
-                                  <= Long_Long_Integer (Data'Last)))
-      and then L.Data_Start >= Data'First)
+   --  A colour table of Colours entries at Palette lies within Data.
+   function Table_Fits (Palette, Colours : Natural; Data : Byte_Array) return Boolean is
+     (Colours <= 256
+      and then (Colours = 0
+                or else (Palette >= Data'First
+                         and then Palette <= Data'Last
+                         and then Long_Long_Integer (Palette) + 3 * Long_Long_Integer (Colours) - 1
+                                  <= Long_Long_Integer (Data'Last))))
    with Pre => Data'Last <= Max_Input;
+
+   function Fits (I : Image_Layout; Data : Byte_Array) return Boolean is
+     (I.Left < Max_Side and then I.Top < Max_Side
+      and then I.Width < Max_Side and then I.Height < Max_Side
+      and then Long_Long_Integer (I.Width) * Long_Long_Integer (I.Height) <= Max_Pixels
+      and then I.Min_Code_Size in 1 .. 8
+      and then Table_Fits (I.Palette, I.Colours, Data)
+      and then I.Data_Start >= Data'First)
+   with Pre => Data'Last <= Max_Input;
+
+   --  The method from a Graphic Control Extension's flags (bits 2 to 4).
+   function Method (Flags : Byte) return Disposal_Method is
+     (case (Flags / 4) mod 8 is
+         when 1 => Keep,
+         when 2 => Clear,
+         when 3 => Restore,
+         when others => None);
 
    --  Past one run of sub-blocks (a length byte, that many bytes, until a
    --  length of 0): Pos is left after the 0.
@@ -76,15 +98,28 @@ package body Pictura.GIF with SPARK_Mode is
       end loop;
    end Skip_Sub_Blocks;
 
-   --  The screen, the colour tables and the extensions, up to the first
-   --  image's data.
-   procedure Scan (Data : Byte_Array; L : out Layout; Result : out Status)
+   --  The signature, the logical screen and the global colour table. Next
+   --  is the first block after them.
+   procedure Scan_Screen
+     (Data    : Byte_Array;
+      Width   : out Natural;
+      Height  : out Natural;
+      Palette : out Natural;
+      Colours : out Natural;
+      Next    : out Natural;
+      Result  : out Status)
    with Pre  => Data'Last <= Max_Input,
-        Post => (if Result = Ok then Fits (L, Data))
+        Post => Width < 2**16 and then Height < 2**16
+                and then (if Result = Ok
+                          then Table_Fits (Palette, Colours, Data)
+                               and then Next >= Data'First and then Next <= Data'Last + 1)
    is
-      Pos : Natural;
    begin
-      L := (others => <>);
+      Width := 0;
+      Height := 0;
+      Palette := 0;
+      Colours := 0;
+      Next := 0;
       if Data'Length < 13 then
          Result := Truncated;
          return;
@@ -97,59 +132,109 @@ package body Pictura.GIF with SPARK_Mode is
          Result := Malformed;
          return;
       end if;
+      Width := Word (Data, Data'First + 6);
+      Height := Word (Data, Data'First + 8);
+      Next := Data'First + 13;
       declare
-         Screen_W : constant Natural := Word (Data, Data'First + 6);
-         Screen_H : constant Natural := Word (Data, Data'First + 8);
-         Packed   : constant Byte := Data (Data'First + 10);
+         Packed : constant Byte := Data (Data'First + 10);
       begin
-         L.H.Width := Screen_W;
-         L.H.Height := Screen_H;
-         Pos := Data'First + 13;
          if Packed >= 128 then   --  a global colour table
-            L.Colours := Entries (Packed);
-            L.Palette := Pos;
-            if Long_Long_Integer (Pos) + 3 * Long_Long_Integer (L.Colours) - 1 > Long_Long_Integer (Data'Last) then
+            Colours := Entries (Packed);
+            Palette := Next;
+            if Long_Long_Integer (Next) + 3 * Long_Long_Integer (Colours) - 1 > Long_Long_Integer (Data'Last) then
+               Colours := 0;
                Result := Truncated;
                return;
             end if;
-            Pos := Pos + 3 * L.Colours;
+            Next := Next + 3 * Colours;
          end if;
       end;
+      Result := Ok;
+   end Scan_Screen;
 
-      --  Extensions until the first image's descriptor.
+   --  From the block at Pos: the extensions up to the next image, its
+   --  descriptor and colour table (Global_* when it has none of its own).
+   --  Ended is True, and I is not read, when the trailer (At_Trailer) or
+   --  the end of the data comes first. A NETSCAPE2.0 extension sets Loops.
+   procedure Scan_Image
+     (Data           : Byte_Array;
+      Pos            : Natural;
+      Global_Palette : Natural;
+      Global_Colours : Natural;
+      I              : out Image_Layout;
+      Loops          : in out Natural;
+      Ended          : out Boolean;
+      At_Trailer     : out Boolean;
+      Result         : out Status)
+   with Pre  => Data'Last <= Max_Input and then Pos >= Data'First and then Pos <= Data'Last + 1
+                and then Table_Fits (Global_Palette, Global_Colours, Data),
+        Post => (if Result = Ok and then not Ended then Fits (I, Data))
+   is
+      P : Natural := Pos;
+   begin
+      I := (others => <>);
+      I.Palette := Global_Palette;
+      I.Colours := Global_Colours;
+      Ended := False;
+      At_Trailer := False;
+
+      --  Extensions until the image's descriptor.
       loop
-         pragma Loop_Invariant (Pos >= Data'First and then Pos <= Data'Last + 1);
-         pragma Loop_Invariant
-           (L.Colours <= 256
-            and then (L.Colours = 0
-                      or else (L.Palette >= Data'First and then L.Palette <= Data'Last
-                               and then Long_Long_Integer (L.Palette) + 3 * Long_Long_Integer (L.Colours) - 1
-                                        <= Long_Long_Integer (Data'Last))));
-         pragma Loop_Variant (Increases => Pos);
-         if Pos > Data'Last then
-            Result := Truncated;
+         pragma Loop_Invariant (P >= Data'First and then P <= Data'Last + 1);
+         pragma Loop_Invariant (Table_Fits (I.Palette, I.Colours, Data));
+         pragma Loop_Variant (Increases => P);
+         if P > Data'Last then
+            Ended := True;
+            Result := Ok;
             return;
          end if;
-         case Data (Pos) is
+         case Data (P) is
             when 16#21# =>   --  an extension: its label, then sub-blocks
-               if Pos + 1 > Data'Last then
+               if P + 1 > Data'Last then
                   Result := Truncated;
                   return;
                end if;
                --  A Graphic Control Extension: 4 bytes, the flags first.
-               if Data (Pos + 1) = 16#F9# and then Pos + 6 <= Data'Last and then Data (Pos + 2) = 4 then
-                  L.H.Transparent := Data (Pos + 3) mod 2 = 1;
-                  L.Clear_Index := Natural (Data (Pos + 6));
+               if Data (P + 1) = 16#F9# and then P + 6 <= Data'Last and then Data (P + 2) = 4 then
+                  I.Transparent := Data (P + 3) mod 2 = 1;
+                  I.Disposal := Method (Data (P + 3));
+                  I.Delay_Time := Word (Data, P + 4);
+                  I.Clear_Index := Natural (Data (P + 6));
                end if;
-               Pos := Pos + 2;
-               Skip_Sub_Blocks (Data, Pos, Result);
+               --  NETSCAPE2.0 (or ANIMEXTS1.0): sub-block 1 is the loop count.
+               if Data (P + 1) = 16#FF# and then P + 18 <= Data'Last and then Data (P + 2) = 11
+                 and then Data (P + 14) = 3 and then Data (P + 15) = 1
+                 and then ((Data (P + 3) = Character'Pos ('N') and then Data (P + 4) = Character'Pos ('E')
+                            and then Data (P + 5) = Character'Pos ('T') and then Data (P + 6) = Character'Pos ('S')
+                            and then Data (P + 7) = Character'Pos ('C') and then Data (P + 8) = Character'Pos ('A')
+                            and then Data (P + 9) = Character'Pos ('P') and then Data (P + 10) = Character'Pos ('E')
+                            and then Data (P + 11) = Character'Pos ('2') and then Data (P + 12) = Character'Pos ('.')
+                            and then Data (P + 13) = Character'Pos ('0'))
+                           or else
+                           (Data (P + 3) = Character'Pos ('A') and then Data (P + 4) = Character'Pos ('N')
+                            and then Data (P + 5) = Character'Pos ('I') and then Data (P + 6) = Character'Pos ('M')
+                            and then Data (P + 7) = Character'Pos ('E') and then Data (P + 8) = Character'Pos ('X')
+                            and then Data (P + 9) = Character'Pos ('T') and then Data (P + 10) = Character'Pos ('S')
+                            and then Data (P + 11) = Character'Pos ('1') and then Data (P + 12) = Character'Pos ('.')
+                            and then Data (P + 13) = Character'Pos ('0')))
+               then
+                  declare
+                     Count : constant Natural := Word (Data, P + 16);
+                  begin
+                     Loops := (if Count = 0 then 0 else Count + 1);
+                  end;
+               end if;
+               P := P + 2;
+               Skip_Sub_Blocks (Data, P, Result);
                if Result /= Ok then
                   return;
                end if;
-            when 16#2C# =>   --  the first image's descriptor
+            when 16#2C# =>   --  the image's descriptor
                exit;
-            when 16#3B# =>   --  the trailer, before any image
-               Result := Malformed;
+            when 16#3B# =>   --  the trailer
+               Ended := True;
+               At_Trailer := True;
+               Result := Ok;
                return;
             when others =>
                Result := Malformed;
@@ -157,53 +242,95 @@ package body Pictura.GIF with SPARK_Mode is
          end case;
       end loop;
 
-      if Pos > Data'Last - 10 then
+      if P > Data'Last - 10 then
          Result := Truncated;
          return;
       end if;
       declare
-         Packed : constant Byte := Data (Pos + 9);
+         Packed : constant Byte := Data (P + 9);
       begin
-         L.H.Left := Word (Data, Pos + 1);
-         L.H.Top := Word (Data, Pos + 3);
-         L.H.Image_Width := Word (Data, Pos + 5);
-         L.H.Image_Height := Word (Data, Pos + 7);
-         L.H.Interlaced := (Packed / 64) mod 2 = 1;
-         Pos := Pos + 10;
+         I.Left := Word (Data, P + 1);
+         I.Top := Word (Data, P + 3);
+         I.Width := Word (Data, P + 5);
+         I.Height := Word (Data, P + 7);
+         I.Interlaced := (Packed / 64) mod 2 = 1;
+         P := P + 10;
          if Packed >= 128 then   --  a local colour table, used in place of the global one
-            L.Colours := Entries (Packed);
-            L.Palette := Pos;
-            if Long_Long_Integer (Pos) + 3 * Long_Long_Integer (L.Colours) - 1 > Long_Long_Integer (Data'Last) then
+            if Long_Long_Integer (P) + 3 * Long_Long_Integer (Entries (Packed)) - 1 > Long_Long_Integer (Data'Last)
+            then
                Result := Truncated;
                return;
             end if;
-            Pos := Pos + 3 * L.Colours;
+            I.Colours := Entries (Packed);
+            I.Palette := P;
+            P := P + 3 * I.Colours;
          end if;
       end;
-      if Pos > Data'Last then
+      if P > Data'Last then
          Result := Truncated;
          return;
       end if;
-      L.Min_Code_Size := Natural (Data (Pos));
-      L.Data_Start := Pos + 1;
-      if L.Min_Code_Size not in 1 .. 8 then
-         L.Min_Code_Size := 2;
-         Result := (if Natural (Data (Pos)) in 9 .. 11 then Unsupported else Malformed);
+      I.Min_Code_Size := Natural (Data (P));
+      I.Data_Start := P + 1;
+      if I.Min_Code_Size not in 1 .. 8 then
+         I.Min_Code_Size := 2;
+         Result := (if Natural (Data (P)) in 9 .. 11 then Unsupported else Malformed);
          return;
       end if;
+      if Long_Long_Integer (I.Width) * Long_Long_Integer (I.Height) > Max_Pixels then
+         Result := Too_Large;
+         return;
+      end if;
+      Result := Ok;
+   end Scan_Image;
+
+   --  The screen, and the first image, with the screen grown to hold it.
+   procedure Scan (Data : Byte_Array; H : out Header; I : out Image_Layout; Result : out Status)
+   with Pre  => Data'Last <= Max_Input,
+        Post => (if Result = Ok then Valid (H) and then Fits (I, Data)
+                   and then I.Left = H.Left and then I.Top = H.Top
+                   and then I.Width = H.Image_Width and then I.Height = H.Image_Height)
+   is
+      W, Ht, Palette, Colours, Next : Natural;
+      Loops      : Natural := 1;
+      Ended      : Boolean;
+      At_Trailer : Boolean;
+   begin
+      H := (others => <>);
+      I := (others => <>);
+      Scan_Screen (Data, W, Ht, Palette, Colours, Next, Result);
+      if Result /= Ok then
+         return;
+      end if;
+      pragma Warnings (GNATprove, Off, """Loops"" is set by",
+                       Reason => "the loop count is the animation's to read, not the header's");
+      Scan_Image (Data, Next, Palette, Colours, I, Loops, Ended, At_Trailer, Result);
+      pragma Warnings (GNATprove, On, """Loops"" is set by");
+      if Result /= Ok then
+         return;
+      end if;
+      if Ended then   --  no image: the trailer, or the end of the data
+         Result := (if At_Trailer then Malformed else Truncated);
+         return;
+      end if;
+      H.Left := I.Left;
+      H.Top := I.Top;
+      H.Image_Width := I.Width;
+      H.Image_Height := I.Height;
+      H.Interlaced := I.Interlaced;
+      H.Transparent := I.Transparent;
 
       --  The screen grows to hold the first image (a screen of 0 by 0, which
       --  some encoders write, is the case where it is all image), as Pillow
       --  and Chromium read it: none of the picture is lost.
-      L.H.Width := Natural'Max (L.H.Width, L.H.Left + L.H.Image_Width);
-      L.H.Height := Natural'Max (L.H.Height, L.H.Top + L.H.Image_Height);
-      if L.H.Width = 0 or else L.H.Height = 0 then
+      H.Width := Natural'Max (W, I.Left + I.Width);
+      H.Height := Natural'Max (Ht, I.Top + I.Height);
+      if H.Width = 0 or else H.Height = 0 then
          Result := Malformed;
          return;
       end if;
-      if L.H.Width > Max_Side or else L.H.Height > Max_Side
-        or else Long_Long_Integer (L.H.Width) * Long_Long_Integer (L.H.Height) > Max_Pixels
-        or else Long_Long_Integer (L.H.Image_Width) * Long_Long_Integer (L.H.Image_Height) > Max_Pixels
+      if H.Width > Max_Side or else H.Height > Max_Side
+        or else Long_Long_Integer (H.Width) * Long_Long_Integer (H.Height) > Max_Pixels
       then
          Result := Too_Large;
          return;
@@ -212,52 +339,45 @@ package body Pictura.GIF with SPARK_Mode is
    end Scan;
 
    procedure Read_Header (Data : Byte_Array; H : out Header; Result : out Status) is
-      L : Layout;
+      I : Image_Layout;
    begin
-      Scan (Data, L, Result);
-      H := L.H;
+      pragma Warnings (GNATprove, Off, """I"" is set by", Reason => "the header is all that is asked for");
+      Scan (Data, H, I, Result);
+      pragma Warnings (GNATprove, On, """I"" is set by");
    end Read_Header;
 
-   procedure Decode
+   --  Image I's pixels drawn on a screen of Width by Height in Image: a
+   --  pixel of the transparent colour leaves what is under it, and what
+   --  falls outside the screen is dropped.
+   procedure Draw
      (Data   : Byte_Array;
+      I      : Image_Layout;
+      Width  : Natural;
+      Height : Natural;
       Image  : in out Byte_Array;
-      H      : out Header;
       Result : out Status)
+   with Pre => Data'Last <= Max_Input and then Fits (I, Data)
+               and then Width in 1 .. Max_Side and then Height in 1 .. Max_Side
+               and then Image'Last < Natural'Last
    is
-      L : Layout;
    begin
-      Scan (Data, L, Result);
-      H := L.H;
-      if Result /= Ok then
-         return;
-      end if;
-      if Image'Length < Image_Size (H) then
-         Result := Too_Small;
-         return;
-      end if;
-
-      --  The screen is transparent until drawn on.
-      for I in Image'First .. Image'First + Image_Size (H) - 1 loop
-         Image (I) := 0;
-      end loop;
-
       declare
          subtype Side is Natural range 0 .. Max_Side;
-         Min_Size   : constant Natural range 1 .. 8 := L.Min_Code_Size;
+         Min_Size   : constant Natural range 1 .. 8 := I.Min_Code_Size;
          Clear_Code : constant Natural range 2 .. 256 := Power (Min_Size);
          End_Code   : constant Natural := Clear_Code + 1;
-         Screen_W   : constant Side := H.Width;
-         Screen_H   : constant Side := H.Height;
-         Left       : constant Side := H.Left;
-         Top        : constant Side := H.Top;
-         Image_W    : constant Side := H.Image_Width;
-         Image_H    : constant Side := H.Image_Height;
+         Screen_W   : constant Side := Width;
+         Screen_H   : constant Side := Height;
+         Left       : constant Side := I.Left;
+         Top        : constant Side := I.Top;
+         Image_W    : constant Side := I.Width;
+         Image_H    : constant Side := I.Height;
          Total      : constant Natural range 0 .. Max_Pixels := Image_W * Image_H;
-         Colours    : constant Natural range 0 .. 256 := L.Colours;
-         Palette    : constant Natural := L.Palette;
-         Clear_Index : constant Natural := L.Clear_Index;
-         Interlaced : constant Boolean := H.Interlaced;
-         See_Through : constant Boolean := H.Transparent;
+         Colours    : constant Natural range 0 .. 256 := I.Colours;
+         Palette    : constant Natural := I.Palette;
+         Clear_Index : constant Natural := I.Clear_Index;
+         Interlaced : constant Boolean := I.Interlaced;
+         See_Through : constant Boolean := I.Transparent;
 
          --  Each entry is its prefix entry and one more byte.
          Prefix : Code_Links := [others => 0];
@@ -270,7 +390,7 @@ package body Pictura.GIF with SPARK_Mode is
          Old       : Integer := -1;   --  the code before, -1 after a Clear
 
          --  The bits, low first, across the sub-blocks.
-         Pos        : Natural := L.Data_Start;
+         Pos        : Natural := I.Data_Start;
          Block_Left : Natural range 0 .. 255 := 0;   --  bytes left in the sub-block being read
          Ended      : Boolean := False;              --  its length-0 sub-block was reached
          Acc        : Bits := 0;                     --  bits read, not yet used
@@ -333,7 +453,7 @@ package body Pictura.GIF with SPARK_Mode is
                      At_Pixel : constant Natural := Natural (Off);
                   begin
                      if See_Through and then C = Clear_Index then
-                        null;   --  stays transparent
+                        null;   --  what is under it shows
                      elsif C < Colours then
                         declare
                            Entry_At : constant Long_Long_Integer :=
@@ -348,8 +468,11 @@ package body Pictura.GIF with SPARK_Mode is
                            end if;
                            Image (At_Pixel + 3) := 255;
                         end;
-                     else
-                        Image (At_Pixel + 3) := 255;   --  past the colour table: black
+                     else   --  past the colour table: black
+                        Image (At_Pixel) := 0;
+                        Image (At_Pixel + 1) := 0;
+                        Image (At_Pixel + 2) := 0;
+                        Image (At_Pixel + 3) := 255;
                      end if;
                   end;
                end;
@@ -484,6 +607,175 @@ package body Pictura.GIF with SPARK_Mode is
             end;
          end loop;
       end;
+   end Draw;
+
+   procedure Decode
+     (Data   : Byte_Array;
+      Image  : in out Byte_Array;
+      H      : out Header;
+      Result : out Status)
+   is
+      I : Image_Layout;
+   begin
+      Scan (Data, H, I, Result);
+      if Result /= Ok then
+         return;
+      end if;
+      if Image'Length < Image_Size (H) then
+         Result := Too_Small;
+         return;
+      end if;
+
+      --  The screen is transparent until drawn on.
+      for K in Image'First .. Image'First + Image_Size (H) - 1 loop
+         Image (K) := 0;
+      end loop;
+      Draw (Data, I, H.Width, H.Height, Image, Result);
    end Decode;
+
+   --  ---------------------------------------------------------- animation
+
+   procedure Start
+     (Data   : Byte_Array;
+      H      : Header;
+      A      : out Animation;
+      Canvas : in out Byte_Array;
+      Saved  : in out Byte_Array;
+      Result : out Status)
+   is
+      W, Ht, Palette, Colours, Next : Natural;
+   begin
+      A := (Width => H.Width, Height => H.Height, others => <>);
+      pragma Warnings (GNATprove, Off, "is set by ""Scan_Screen""",
+                       Reason => "the screen's size is the header's, grown to hold the first image");
+      Scan_Screen (Data, W, Ht, Palette, Colours, Next, Result);
+      pragma Warnings (GNATprove, On, "is set by ""Scan_Screen""");
+      if Result /= Ok then
+         return;
+      end if;
+      if Canvas'Length < Image_Size (H) or else Saved'Length < Image_Size (H) then
+         Result := Too_Small;
+         return;
+      end if;
+      A.Palette := Palette;
+      A.Colours := Colours;
+      A.Next := Next;
+      for K in Canvas'First .. Canvas'First + Image_Size (H) - 1 loop
+         Canvas (K) := 0;
+      end loop;
+      for K in Saved'First .. Saved'First + Image_Size (H) - 1 loop
+         Saved (K) := 0;
+      end loop;
+   end Start;
+
+   procedure Next_Frame
+     (Data   : Byte_Array;
+      H      : Header;
+      A      : in out Animation;
+      Canvas : in out Byte_Array;
+      Saved  : in out Byte_Array;
+      F      : out Frame;
+      Done   : out Boolean;
+      Result : out Status)
+   is
+      Size : constant Natural := Image_Size (H);
+
+      --  The last frame's rectangle, as far as it lies on the screen, made
+      --  transparent (Clear) or put back from Saved (Restore).
+      procedure Dispose (Method : Disposal_Method)
+      with Pre => Canvas'Last < Natural'Last and then Saved'Last < Natural'Last
+                  and then Canvas'Length >= Size and then Saved'Length >= Size
+      is
+         X0 : constant Natural := Natural'Min (A.Last.Left, H.Width);
+         Y0 : constant Natural := Natural'Min (A.Last.Top, H.Height);
+         X1 : constant Natural :=
+           Natural'Min (Natural'Min (A.Last.Left, Max_Side) + Natural'Min (A.Last.Width, Max_Side), H.Width);
+         Y1 : constant Natural :=
+           Natural'Min (Natural'Min (A.Last.Top, Max_Side) + Natural'Min (A.Last.Height, Max_Side), H.Height);
+      begin
+         if Method not in Clear | Restore then
+            return;
+         end if;
+         for Y in Y0 .. Y1 - 1 loop
+            for X in X0 .. X1 - 1 loop
+               declare
+                  Off : constant Natural := 4 * (Y * H.Width + X);
+               begin
+                  for C in 0 .. 3 loop
+                     Canvas (Canvas'First + Off + C) :=
+                       (if Method = Clear then 0 else Saved (Saved'First + Off + C));
+                  end loop;
+               end;
+            end loop;
+         end loop;
+      end Dispose;
+
+      I          : Image_Layout;
+      Ended      : Boolean;
+      At_Trailer : Boolean;
+      Pos        : Natural;
+      Skipped    : Status;
+   begin
+      F := (others => <>);
+      Done := False;
+      if A.Ended or else A.Next < Data'First or else A.Next > Data'Last + 1
+        or else not Table_Fits (A.Palette, A.Colours, Data)
+      then
+         A.Ended := True;
+         Done := True;
+         Result := Ok;
+         return;
+      end if;
+      if Canvas'Length < Size or else Saved'Length < Size then
+         Result := Too_Small;
+         return;
+      end if;
+
+      Scan_Image (Data, A.Next, A.Palette, A.Colours, I, A.Loops, Ended, At_Trailer, Result);
+      if Result /= Ok or else Ended then
+         A.Ended := True;
+         Done := Result = Ok;
+         if Done and then A.Frames = 0 then   --  no image at all
+            Done := False;
+            Result := (if At_Trailer then Malformed else Truncated);
+         end if;
+         return;
+      end if;
+
+      if A.Frames > 0 then
+         Dispose (A.Last.Disposal);
+      end if;
+      F := (Left        => I.Left,
+            Top         => I.Top,
+            Width       => I.Width,
+            Height      => I.Height,
+            Delay_Time  => I.Delay_Time,
+            Disposal    => I.Disposal,
+            Transparent => I.Transparent,
+            Interlaced  => I.Interlaced);
+      if F.Disposal = Restore then   --  the screen as it was, to be put back
+         for K in 0 .. Size - 1 loop
+            Saved (Saved'First + K) := Canvas (Canvas'First + K);
+         end loop;
+      end if;
+      Draw (Data, I, H.Width, H.Height, Canvas, Result);
+      A.Last := F;
+      if A.Frames < Natural'Last then
+         A.Frames := A.Frames + 1;
+      end if;
+
+      --  The next block, past the image's data.
+      Pos := I.Data_Start;
+      if Pos > Data'Last + 1 then
+         A.Ended := True;
+         return;
+      end if;
+      Skip_Sub_Blocks (Data, Pos, Skipped);
+      if Result /= Ok or else Skipped /= Ok then
+         A.Ended := True;
+      else
+         A.Next := Pos;
+      end if;
+   end Next_Frame;
 
 end Pictura.GIF;
