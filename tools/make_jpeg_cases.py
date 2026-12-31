@@ -29,13 +29,17 @@ def expected(jpg):
     if r.returncode != 0:
         return None
     data = r.stdout
-    # P5/P6 with a header of three numbers
+    # P5/P6 with a header of three numbers; 12-bit JPEGs come as 16-bit
+    # samples to 4095, which Pictura gives shifted right by 4.
     parts = data.split(maxsplit=4)
-    kind, w, h = parts[0], int(parts[1]), int(parts[2])
-    pixels = parts[4] if len(parts) > 4 else b""
-    pixels = data[len(data) - (w * h * (3 if kind == b"P6" else 1)):]
+    kind, w, h, mx = parts[0], int(parts[1]), int(parts[2]), int(parts[3])
+    channels = 3 if kind == b"P6" else 1
+    size = 2 if mx > 255 else 1
+    pixels = data[len(data) - w * h * channels * size:]
+    if size == 2:
+        pixels = bytes(((pixels[i] << 8) | pixels[i + 1]) >> 4 for i in range(0, len(pixels), 2))
     rgba = bytearray()
-    step = 3 if kind == b"P6" else 1
+    step = channels
     for i in range(0, len(pixels), step):
         p = pixels[i:i + step]
         rgba += (p if step == 3 else p * 3) + b"\xff"
@@ -77,9 +81,9 @@ case("mixed-sampling", big, "-sample", "2x1,1x2,1x1")
 case("luma-smaller", big, "-sample", "1x1,2x2,1x1")
 case("float-dct-encoder", big, "-dct", "float")
 case("baseline-tables", big, "-baseline", "-quality", "10")
-case("arithmetic", big, "-arithmetic", status="unsupported")
-case("arithmetic-progressive", big, "-arithmetic", "-progressive", status="unsupported")
-case("precision-12", big, "-precision", "12", status="unsupported")
+case("arithmetic", big, "-arithmetic")
+case("arithmetic-progressive", big, "-arithmetic", "-progressive")
+case("precision-12", big, "-precision", "12")
 
 # Broken files: truncated, and a wrong marker.
 good = open(f"{out}/q75.jpg", "rb").read()

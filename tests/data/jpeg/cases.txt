@@ -56,9 +56,9 @@ mixed-sampling ok 211 157 383b3bc5
 luma-smaller ok 211 157 dd1e9889
 float-dct-encoder ok 211 157 85646598
 baseline-tables ok 211 157 a54d724f
-arithmetic unsupported
-arithmetic-progressive unsupported
-precision-12 unsupported
+arithmetic ok 211 157 c46dd26b
+arithmetic-progressive ok 211 157 c46dd26b
+precision-12 ok 211 157 2a798c41
 truncated-header truncated
 truncated-scan truncated
 no-soi malformed

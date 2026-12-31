@@ -461,9 +461,8 @@ procedure Test_Pictura is
       end if;
    end Decode_JPEG;
 
-   procedure Test_JPEG is
+   procedure Test_JPEG (Dir : String) is
       use type Checksums.Word;
-      Dir   : constant String := "tests/data/jpeg/";
       List  : File_Type;
       Count, Passed : Natural := 0;
    begin
@@ -508,7 +507,7 @@ procedure Test_Pictura is
          end;
       end loop;
       Close (List);
-      Put_Line ("JPEG files passed:" & Passed'Image & " of" & Count'Image);
+      Put_Line ("JPEG files (" & Dir & ") passed:" & Passed'Image & " of" & Count'Image);
    end Test_JPEG;
 
    --  TIFF, read from memory through Read_At.
@@ -1275,9 +1274,8 @@ procedure Test_Pictura is
                 & " refused, the rest decoded)");
    end Test_Hostile_WebP;
 
-   procedure Test_Hostile_JPEG is
+   procedure Test_Hostile_JPEG (Dir : String) is
       use type Checksums.Word;
-      Dir   : constant String := "tests/data/jpeg/";
       List  : File_Type;
       Seed  : Checksums.Word := 88_675_123;
       Tried, Refused : Natural := 0;
@@ -1334,7 +1332,7 @@ procedure Test_Pictura is
          end;
       end loop;
       Close (List);
-      Put_Line ("hostile JPEG files read without an exception:" & Tried'Image & " (" & Refused'Image
+      Put_Line ("hostile JPEG files (" & Dir & ") read without an exception:" & Tried'Image & " (" & Refused'Image
                 & " refused, the rest decoded)");
    end Test_Hostile_JPEG;
 
@@ -1342,7 +1340,8 @@ begin
    Test_Checksums;
    Test_Zlib;
    Test_PNG;
-   Test_JPEG;
+   Test_JPEG ("tests/data/jpeg/");
+   Test_JPEG ("tests/data/jpeg_gaps/");
    Test_TIFF;
    Test_GIF;
    Test_GIF_Animation;
@@ -1352,7 +1351,8 @@ begin
    Test_APNG;
    Test_Hostile ("tests/data/pngsuite/");
    Test_Hostile ("tests/data/apng/");
-   Test_Hostile_JPEG;
+   Test_Hostile_JPEG ("tests/data/jpeg/");
+   Test_Hostile_JPEG ("tests/data/jpeg_gaps/");
    Test_Hostile_TIFF;
    Test_Hostile_GIF ("tests/data/gif/");
    Test_Hostile_GIF ("tests/data/gif_animation/");
