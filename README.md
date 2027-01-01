@@ -22,12 +22,13 @@ the most attacked code there is. Pictura is built for that:
 | Package | Reads | Output |
 |---|---|---|
 | `Pictura.PNG` | Every PNG of the standard: greyscale, RGB, palette, with alpha, 1 to 16 bits, interlaced (Adam7); CRCs checked; `tRNS` transparency. Animated PNG (APNG) frame by frame: each disposal (none, background, previous) and blending (source, over), the default image in the animation or apart from it, sequence numbers checked | RGBA, 8 bits |
-| `Pictura.JPEG` | Baseline and progressive JPEG, 1 or 3 components, any sampling, restart markers, JFIF and Adobe colour | RGBA, 8 bits, identical to libjpeg-turbo's default decoder |
-| `Pictura.TIFF` | TIFF 6.0 and BigTIFF, either byte order, strips and tiles, contiguous or separate planes; uncompressed, LZW, Deflate and PackBits, with the horizontal predictor; grey (either polarity) 1 to 16 bits, palettes, RGB 8 and 16 bits, alpha associated or not; several pages | RGBA, 8 or 16 bits, of any region |
+| `Pictura.JPEG` | Baseline, extended and progressive JPEG, 8 or 12-bit samples, 1, 3 or 4 components (grey, YCbCr, RGB, CMYK, YCCK), any sampling, restart markers, Huffman or arithmetic coding, JFIF and Adobe colour | RGBA, 8 bits, identical to libjpeg-turbo's default decoder |
+| `Pictura.TIFF` | TIFF 6.0 and BigTIFF, either byte order, strips and tiles, contiguous or separate planes; uncompressed, LZW, Deflate and PackBits, with the horizontal and floating-point predictors; CCITT fax (Modified Huffman, Group 3 one- and two-dimensional, Group 4); JPEG (each strip or tile after the shared JPEGTables); grey (either polarity) 1 to 16 bits, palettes, RGB, CMYK, YCbCr (any subsampling libtiff reads) and CIE or ICC L\*a\*b\*; unsigned, signed and floating-point samples up to 64 bits; alpha associated or not; several pages | RGBA, 8 or 16 bits, of any region |
 | `Pictura.GIF` | GIF87a and GIF89a: the first image, on the logical screen (grown to hold it), as a browser draws a GIF before it animates; or every frame of the animation in turn, with its delay, its disposal (keep, clear, restore) and the loop count; global and local colour tables, interlacing, the transparent colour | RGBA, 8 bits |
 | `Pictura.WebP` | Lossless WebP (VP8L): every transform (predictor, colour, subtract green, colour indexing with bundled pixels), the colour cache, groups of prefix codes. Lossy WebP (VP8, its key frame): segments, token partitions, every intra mode, the simple and normal loop filters, and its alpha plane (ALPH, raw or lossless, with each of its filters). In the simple container or the extended one (VP8X), its metadata chunks skipped. Animated WebP frame by frame, lossless and lossy frames mixed, blended or not, disposed of or not | RGBA, 8 bits, identical to libwebp's (for lossy, its upsampling of U and V and its conversion to RGB; for an animation, its animation decoder's frames) |
 | `Pictura.Inflate` | DEFLATE in a zlib wrapper, or in PNG's IDAT chunks | bytes |
 | `Pictura.LZW` | TIFF's LZW, and PackBits | bytes |
+| `Pictura.Fax` | CCITT T.4 and T.6 fax, as TIFF holds it | bits, a row a byte-aligned run |
 | `Pictura.Checksums` | CRC-32 and Adler-32 | |
 
 TIFF is read through a generic byte source (`Read_At`), not a buffer
@@ -35,9 +36,14 @@ holding the file: an archive's master image of any size is decoded a
 region at a time, in memory bounded by the region and one strip or tile.
 The Orientation tag is reported, not applied.
 
-Not read yet: CCITT fax (Group 3 and 4) and JPEG inside TIFF, CMYK, YCbCr
-and Lab TIFF, floating-point samples; arithmetic-coded and 12-bit JPEG. Each
-is refused with `Unsupported`.
+YCbCr, L\*a\*b\* and CMYK are made RGB as libtiff's RGBA reader makes
+them, to the byte (its fixed-point YCbCr tables, its single-precision
+L\*a\*b\* arithmetic in its order, its CMYK rule); JPEG strips are libjpeg's
+pixels, as libtiff gives them.
+
+Not read yet: old-style JPEG in TIFF (compression 6), fax's uncompressed
+mode, zstd, LogLuv and ITU L\*a\*b\* TIFF; lossless and hierarchical JPEG.
+Each is refused with `Unsupported`.
 
 Animations are drawn alike: `Start`, then `Next_Frame` until `Done`, each
 call leaving the frame on a canvas of the image's size, which starts
@@ -57,8 +63,10 @@ Pictura.PNG.Decode (Data, Scratch, Image, H, Result);
 
 package Disk_TIFF is new Pictura.TIFF (Disk, Read_At);      --  your byte source
 Disk_TIFF.Read_Page (S, 0, Page, Result);
-Disk_TIFF.Buffer_Sizes (S, Page, X, Y, W, H, Compressed, Block, Result);
-Disk_TIFF.Decode_Region (S, Page, X, Y, W, H, Disk_TIFF.Sixteen, Compressed_Buf, Block_Buf, Image, Result);
+Disk_TIFF.Buffer_Sizes (S, Page, X, Y, W, H, Compressed, Coefficients, Block, Result);
+Disk_TIFF.Decode_Region (S, Page, X, Y, W, H, Disk_TIFF.Sixteen, Compressed_Buf, Coefficient_Buf, Block_Buf,
+                         Image, Result);
+--  (the forms without Coefficients read every page but a JPEG one, which they refuse)
 
 Pictura.GIF.Start (Data, H, A, Canvas, Saved, Result);      --  Canvas and Saved: Image_Size (H) bytes each
 loop
@@ -109,11 +117,17 @@ The tests (in `tests/data`, each set made by a script in `tools/`):
   number out of order, a frame outside the canvas, damaged or short frame
   data, a frame with no data).
 - **JPEG:** 65 files from cjpeg (baseline, progressive, every sampling,
-  restart intervals, greyscale, optimised and arithmetic tables), compared
-  with djpeg's output by CRC.
-- **TIFF:** 233 files of known pixels in every layout, compression, byte
+  restart intervals, greyscale, optimised and arithmetic tables), and 69
+  more (CMYK and YCCK, arithmetic-coded, 12-bit samples),
+  compared with djpeg's output by CRC.
+- **TIFF:** 536 files of known pixels in every layout, compression, byte
   order and depth libtiff's tiffcp writes, each checked whole and as a
-  region at 8 and 16 bits; and the formats that must be refused.
+  region at 8 and 16 bits: CMYK, signed, wide and floating-point samples,
+  fax (Group 3 and 4 in each of tiffcp's options, strips and tiles, either
+  fill order, and Modified Huffman from Pillow's libtiff, at 67 and at 2,700
+  pixels across, where the extended make-up codes come in), and YCbCr,
+  L\*a\*b\* and JPEG against libtiff's own RGBA reader (tiff2rgba), no other
+  reader agreeing with it to the byte; and the formats that must be refused.
 - **GIF:** 90 files written by Pillow, ImageMagick and by hand (every
   palette size, interlacing, transparency, offsets, a screen of 0 by 0, an
   LZW table that fills with no Clear), against Pillow; and 7 that must be
@@ -161,7 +175,9 @@ stated contract:
 <tr><th>Unit</th><th>Checks</th><th>Open</th></tr>
 <tr><td>PNG and APNG (with zlib and checksums)</td><td>970</td><td>0</td></tr>
 <tr><td>LZW and PackBits</td><td>105</td><td>0</td></tr>
-<tr><td>TIFF (through <code>prove/</code>'s instance)</td><td>476</td><td>0</td></tr>
+<tr><td>TIFF (through <code>prove/</code>'s instance), with JPEG in TIFF</td><td>922</td><td>0</td></tr>
+<tr><td>Fax (CCITT T.4 and T.6)</td><td>218</td><td>0</td></tr>
+<tr><td>CIE L*a*b* to sRGB (with its gamma step)</td><td>118</td><td>0</td></tr>
 <tr><td>JPEG</td><td>931</td><td>0</td></tr>
 <tr><td>GIF (with its animation)</td><td>402</td><td>0</td></tr>
 <tr><td>WebP (lossless, and the animation)</td><td>1,101</td><td>0</td></tr>
@@ -169,7 +185,7 @@ stated contract:
 <tr><td>Blending (an animation's frames drawn "over")</td><td>33</td><td>0</td></tr>
 </table>
 
-Every decoder is proved: 4,934 checks, none open. A unit's checks are
+Every decoder is proved: 5,716 checks, none open. A unit's checks are
 the prover's and flow analysis's, each counted once
 (<code>obj/gnatprove/*.spark</code>).
 

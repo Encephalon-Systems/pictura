@@ -533,27 +533,33 @@ procedure Test_Pictura is
      (S : in out Memory; P : Memory_TIFF.Page; X, Y, W, H : Natural; D : Memory_TIFF.Depth;
       Pixels : out Bytes_Access; Result : out Status)
    is
-      Compressed_Size, Block_Size : Natural;
+      Compressed_Size, Coefficient_Count, Block_Size : Natural;
       Limit : constant := 64 * 2**20;   --  what this test will allocate for one buffer
+      type Coefficients_Access is access Pictura.JPEG.Coefficient_Array;
+      procedure Free is new Ada.Unchecked_Deallocation (Pictura.JPEG.Coefficient_Array, Coefficients_Access);
    begin
       Pixels := null;
-      Memory_TIFF.Buffer_Sizes (S, P, X, Y, W, H, Compressed_Size, Block_Size, Result);
+      --  The JPEG-aware pair, which reads every page.
+      Memory_TIFF.Buffer_Sizes (S, P, X, Y, W, H, Compressed_Size, Coefficient_Count, Block_Size, Result);
       if Result /= Ok then
          return;
-      elsif Compressed_Size > Limit or else Block_Size > Limit
+      elsif Compressed_Size > Limit or else Block_Size > Limit or else Coefficient_Count > Limit
         or else Long_Long_Integer (W) * Long_Long_Integer (H) * 8 > Limit
       then
          Result := Too_Large;
          return;
       end if;
       declare
-         Compressed : Bytes_Access := new Byte_Array (0 .. Compressed_Size - 1);
-         Block      : Bytes_Access := new Byte_Array (0 .. Block_Size - 1);
+         Compressed   : Bytes_Access := new Byte_Array (0 .. Compressed_Size - 1);
+         Block        : Bytes_Access := new Byte_Array (0 .. Block_Size - 1);
+         Coefficients : Coefficients_Access := new Pictura.JPEG.Coefficient_Array (0 .. Coefficient_Count - 1);
       begin
          Pixels := new Byte_Array (0 .. W * H * Memory_TIFF.Pixel_Bytes (D) - 1);
-         Memory_TIFF.Decode_Region (S, P, X, Y, W, H, D, Compressed.all, Block.all, Pixels.all, Result);
+         Memory_TIFF.Decode_Region (S, P, X, Y, W, H, D, Compressed.all, Coefficients.all, Block.all, Pixels.all,
+                                    Result);
          Free (Compressed);
          Free (Block);
+         Free (Coefficients);
       end;
    end Decode_TIFF;
 
